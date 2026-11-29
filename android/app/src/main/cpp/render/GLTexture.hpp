@@ -3,6 +3,7 @@
 #include <GLES3/gl3.h>
 #include <imgui.h>
 #include <cstdint>
+#include <utility>
 
 class GLTexture {
 public:
@@ -19,7 +20,7 @@ public:
     void destroy();
 
     bool isValid() const { return m_texId != 0; }
-    ImTextureID imguiId() const { return reinterpret_cast<ImTextureID>(static_cast<intptr_t>(m_texId)); }
+    ImTextureID imguiId() const { return static_cast<ImTextureID>(m_texId); }
     uint32_t width() const { return m_width; }
     uint32_t height() const { return m_height; }
 

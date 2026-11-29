@@ -7,6 +7,7 @@
 
 #include <android/configuration.h>
 #include <android/log.h>
+#include <android/native_window.h>
 #include <android_native_app_glue.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -15,7 +16,10 @@
 #include <imgui_impl_opengl3.h>
 #include <jni.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <string>
 
@@ -28,7 +32,11 @@ struct EngineState {
     EGLContext context = EGL_NO_CONTEXT;
     bool initialized = false;
     bool animating = true;
-    float dpiScale = 2.0f;
+    float dp = 2.5f;
+    float fontBuiltForDp = 0.0f;
+
+    std::atomic<int> insetTopPx{-1};
+    std::atomic<int> insetBottomPx{-1};
 
     LibraryManager library;
     MediaPlayer player;
@@ -68,6 +76,22 @@ void callBoolActivityMethod(struct android_app* app, const char* methodName, boo
     if (attached) app->activity->vm->DetachCurrentThread();
 }
 
+void rebuildFontForDp(EngineState* st, float dp) {
+    if (std::abs(st->fontBuiltForDp - dp) < 0.08f) return;
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+    ImFontConfig cfg;
+    cfg.SizePixels = std::round(15.0f * dp);
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 2;
+    io.Fonts->AddFontDefault(&cfg);
+    io.Fonts->Build();
+    io.FontGlobalScale = 1.0f;
+    ImGui_ImplOpenGL3_DestroyFontsTexture();
+    ImGui_ImplOpenGL3_CreateFontsTexture();
+    st->fontBuiltForDp = dp;
+}
+
 bool initDisplay(EngineState* st) {
     if (!st->app->window) return false;
 
@@ -105,17 +129,20 @@ bool initDisplay(EngineState* st) {
     st->surface = surface;
     st->context = context;
 
-    int32_t density = AConfiguration_getDensity(st->app->config);
-    st->dpiScale = (density > 0) ? (static_cast<float>(density) / 160.0f) : 2.5f;
-    if (st->dpiScale < 1.5f) st->dpiScale = 1.5f;
-    if (st->dpiScale > 4.0f) st->dpiScale = 4.0f;
+    int32_t winW = ANativeWindow_getWidth(st->app->window);
+    if (winW > 0) {
+        st->dp = std::clamp(static_cast<float>(winW) / 390.0f, 1.5f, 4.5f);
+    } else {
+        int32_t density = AConfiguration_getDensity(st->app->config);
+        st->dp = std::clamp((density > 0) ? (static_cast<float>(density) / 160.0f) : 2.5f, 1.5f, 4.5f);
+    }
 
     if (!st->initialized) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
         io.IniFilename = nullptr;
-        io.FontGlobalScale = st->dpiScale;
+        io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
 
         ImGui_ImplAndroid_Init(st->app->window);
         ImGui_ImplOpenGL3_Init("#version 300 es");
@@ -123,7 +150,7 @@ bool initDisplay(EngineState* st) {
         std::string dataPath = std::string(st->app->activity->internalDataPath ? st->app->activity->internalDataPath : "/data/local/tmp") + "/library.json";
         st->library.load(dataPath);
         st->player.init();
-        st->icons.loadAll(64);
+        st->icons.loadAll(128);
 
         PlatformBridge bridge;
         bridge.requestPickAudioFile = [app = st->app]() {
@@ -134,12 +161,14 @@ bool initDisplay(EngineState* st) {
         };
 
         st->ui = std::make_unique<AppUI>(st->icons, st->library, st->player, std::move(bridge));
-        st->ui->init();
-        ImGui::GetStyle().ScaleAllSizes(st->dpiScale * 0.65f);
+        st->ui->init(st->dp);
+        rebuildFontForDp(st, st->dp);
         st->initialized = true;
     } else {
         ImGui_ImplAndroid_Init(st->app->window);
         ImGui_ImplOpenGL3_Init("#version 300 es");
+        st->fontBuiltForDp = 0.0f;
+        rebuildFontForDp(st, st->dp);
     }
 
     return true;
@@ -182,8 +211,6 @@ void handleCmd(struct android_app* app, int32_t cmd) {
             st->animating = true;
             break;
         case APP_CMD_LOST_FOCUS:
-            if (st->initialized) st->library.save();
-            break;
         case APP_CMD_SAVE_STATE:
             if (st->initialized) st->library.save();
             break;
@@ -204,6 +231,13 @@ Java_com_streampulse_app_MainActivity_nativeOnFilePicked(JNIEnv* env, jobject /*
     if (cPath) env->ReleaseStringUTFChars(jPath, cPath);
     if (cName) env->ReleaseStringUTFChars(jName, cName);
     g_state->ui->onLocalFilePicked(path, name);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_streampulse_app_MainActivity_nativeOnInsetsChanged(JNIEnv* /*env*/, jobject /*thiz*/, jint topPx, jint bottomPx) {
+    if (!g_state) return;
+    g_state->insetTopPx.store(static_cast<int>(topPx));
+    g_state->insetBottomPx.store(static_cast<int>(bottomPx));
 }
 
 void android_main(struct android_app* app) {
@@ -253,15 +287,29 @@ void android_main(struct android_app* app) {
         if (state.animating && state.display != EGL_NO_DISPLAY && state.initialized && state.ui) {
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplAndroid_NewFrame();
-            ImGui::NewFrame();
 
             ImGuiIO& io = ImGui::GetIO();
+            if (io.DisplaySize.x > 0.0f) {
+                float newDp = std::clamp(io.DisplaySize.x / 390.0f, 1.5f, 4.5f);
+                if (std::abs(newDp - state.dp) > 0.1f) {
+                    state.dp = newDp;
+                    rebuildFontForDp(&state, state.dp);
+                }
+            }
+
+            ImGui::NewFrame();
+
             if (io.WantTextInput != prevWantText) {
                 prevWantText = io.WantTextInput;
                 callBoolActivityMethod(app, "setSoftKeyboardVisible", prevWantText);
             }
 
-            state.ui->render(24.0f * state.dpiScale * 0.5f, 16.0f * state.dpiScale * 0.5f);
+            int rawTop = state.insetTopPx.load();
+            int rawBot = state.insetBottomPx.load();
+            float safeTop = (rawTop >= 0) ? static_cast<float>(rawTop) : (28.0f * state.dp);
+            float safeBot = (rawBot >= 0) ? static_cast<float>(rawBot) : (24.0f * state.dp);
+
+            state.ui->render(state.dp, safeTop, safeBot);
 
             ImGui::Render();
             TemplatePalette pal = state.ui->activePalette();

@@ -39,7 +39,8 @@ AppUI::~AppUI() {
     shutdown();
 }
 
-void AppUI::init() {
+void AppUI::init(float dpVal) {
+    m_dp = dpVal;
     AppSettings st = m_library.settings();
     m_selectedPlaylistId = st.selectedPlaylistId;
     m_shuffle = st.shuffle;
@@ -51,7 +52,8 @@ void AppUI::init() {
     m_player.setAudioMixer(st.preampDb, st.balance, st.stereoWidth, st.monoMix, st.softLimiter);
 
     createDefaultCover();
-    applyPaletteStyle(activePalette());
+    applyPaletteStyle(activePalette(), m_dp);
+    m_appliedStyleDp = m_dp;
 }
 
 void AppUI::shutdown() {
@@ -67,6 +69,19 @@ TemplatePalette AppUI::activePalette() const {
         return paletteFromCustom(st.customThemes[st.activeCustomThemeIndex]);
     }
     return getTemplatePalette(st.activeTemplate);
+}
+
+void AppUI::handleTouchScroll(bool horizontal) {
+    if (!ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) return;
+    if (ImGui::IsMouseDragging(ImGuiMouseButton_Left, dp(8.0f))) {
+        m_wasDragging = true;
+        ImVec2 delta = ImGui::GetIO().MouseDelta;
+        if (horizontal) {
+            ImGui::SetScrollX(ImGui::GetScrollX() - delta.x);
+        } else {
+            ImGui::SetScrollY(ImGui::GetScrollY() - delta.y);
+        }
+    }
 }
 
 void AppUI::createDefaultCover() {
@@ -109,11 +124,6 @@ void AppUI::onLocalFilePicked(const std::string& filePath, const std::string& di
     m_pendingPickedFiles.emplace_back(filePath, displayName);
 }
 
-void AppUI::resetSleepTimerCountdown() {
-    AppSettings st = m_library.settings();
-    m_sleepRemainingSec = static_cast<double>(std::max(1, st.sleepTimer.durationMinutes)) * 60.0;
-}
-
 std::string AppUI::sleepTimerStatusText() const {
     AppSettings st = m_library.settings();
     if (!st.sleepTimer.enabled) return "Inactif";
@@ -152,7 +162,6 @@ void AppUI::updateSleepTimer(double dtSeconds) {
     bool shouldStop = false;
     float fadeMult = 1.0f;
 
-    // Option 1: Countdown duration
     if (sleep.durationEnabled) {
         if (m_player.isPlaying()) {
             m_sleepRemainingSec -= dtSeconds;
@@ -166,7 +175,6 @@ void AppUI::updateSleepTimer(double dtSeconds) {
         }
     }
 
-    // Option 2: Exact clock time (HH:MM)
     if (sleep.clockEnabled) {
         std::time_t now = std::time(nullptr);
         std::tm localTm{};
@@ -194,7 +202,6 @@ void AppUI::updateSleepTimer(double dtSeconds) {
 }
 
 void AppUI::update(double dtSeconds) {
-    // Process any files picked via Android SAF
     {
         std::vector<std::pair<std::string, std::string>> picked;
         {
@@ -333,13 +340,24 @@ void AppUI::playPrev() {
     }
 }
 
-void AppUI::render(float safeTopPx, float safeBottomPx) {
+void AppUI::render(float dpVal, float safeTopPx, float safeBottomPx) {
+    m_dp = dpVal;
+    if (std::abs(m_appliedStyleDp - m_dp) > 0.08f) {
+        applyPaletteStyle(activePalette(), m_dp);
+        m_appliedStyleDp = m_dp;
+    }
+
     ImGuiIO& io = ImGui::GetIO();
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        m_wasDragging = false;
+        m_holdTargetId.clear();
+        m_holdAccumSec = 0.0;
+    }
+
     float winW = io.DisplaySize.x;
     float winH = io.DisplaySize.y;
     if (winW <= 0.0f || winH <= 0.0f) return;
 
-    // Smooth cubic slide-in/out for Phone Focus Player
     float targetFocus = m_focusPlayerOpen ? 1.0f : 0.0f;
     float step = io.DeltaTime * 5.0f;
     if (m_focusAnim < targetFocus) m_focusAnim = std::min(1.0f, m_focusAnim + step);
@@ -348,7 +366,7 @@ void AppUI::render(float safeTopPx, float safeBottomPx) {
 
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
     ImGui::SetNextWindowSize(ImVec2(winW, winH));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(10.0f), dp(4.0f)));
     ImGui::Begin("##PhoneRoot", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -358,7 +376,7 @@ void AppUI::render(float safeTopPx, float safeBottomPx) {
     if (safeTopPx > 0.0f) ImGui::Dummy(ImVec2(0.0f, safeTopPx));
 
     float availH = ImGui::GetContentRegionAvail().y - safeBottomPx;
-    if (availH < 120.0f) availH = 120.0f;
+    if (availH < dp(160.0f)) availH = dp(160.0f);
 
     if (m_focusAnim > 0.01f) {
         float offsetY = availH * (1.0f - easedFocus);
@@ -368,17 +386,18 @@ void AppUI::render(float safeTopPx, float safeBottomPx) {
         renderPhoneFocusPlayer();
         ImGui::EndChild();
     } else {
-        float topBarH = 52.0f;
-        float miniPlayerH = 68.0f;
-        float bottomNavH = 62.0f;
-        float bodyH = std::max(120.0f, availH - topBarH - miniPlayerH - bottomNavH - 14.0f);
+        float topBarH = dp(48.0f);
+        float miniPlayerH = dp(66.0f);
+        float bottomNavH = dp(62.0f);
+        float bodyH = std::max(dp(120.0f), availH - topBarH - miniPlayerH - bottomNavH - dp(16.0f));
 
         ImGui::BeginChild("##PhoneTopBar", ImVec2(0.0f, topBarH), false,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         renderTopBar();
         ImGui::EndChild();
 
-        ImGui::BeginChild("##PhoneBody", ImVec2(0.0f, bodyH), true);
+        ImGui::BeginChild("##PhoneBody", ImVec2(0.0f, bodyH), true, ImGuiWindowFlags_NoScrollWithMouse);
+        handleTouchScroll(false);
         switch (m_activeTab) {
             case MainTab::Playlists:  renderPlaylistsTab(); break;
             case MainTab::Import:     renderImportTab(); break;
@@ -400,6 +419,9 @@ void AppUI::render(float safeTopPx, float safeBottomPx) {
     }
 
     renderCreatePlaylistModal();
+    renderTrackMenuModal();
+    renderPlaylistMenuModal();
+    renderRenamePlaylistModal();
     ImGui::End();
 }
 
@@ -407,33 +429,32 @@ void AppUI::renderTopBar() {
     TemplatePalette pal = activePalette();
     AppSettings st = m_library.settings();
 
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f);
-    m_icons.draw("app_logo", 28.0f, pal.accent);
+    float rowH = ImGui::GetContentRegionAvail().y;
+    float iconSz = dp(26.0f);
+    ImGui::SetCursorPosY((rowH - iconSz) * 0.5f);
+    m_icons.draw("app_logo", iconSz, pal.accent);
     ImGui::SameLine();
     ImGui::SetWindowFontScale(1.15f);
     ImGui::Text("StreamPulse");
     ImGui::SetWindowFontScale(1.0f);
 
     float availW = ImGui::GetContentRegionAvail().x;
-    float rightX = std::max(140.0f, ImGui::GetCursorPosX() + availW - 148.0f);
-    ImGui::SameLine(rightX);
+    float rightBlockW = st.sleepTimer.enabled ? dp(148.0f) : dp(46.0f);
+    ImGui::SameLine(std::max(dp(160.0f), ImGui::GetWindowContentRegionMax().x - rightBlockW));
 
     if (st.sleepTimer.enabled) {
         std::string txt = sleepTimerStatusText();
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.25f));
-        if (ImGui::Button((txt + "##top_sleep").c_str(), ImVec2(88.0f, 34.0f))) {
+        if (ImGui::Button((txt + "##top_sleep").c_str(), ImVec2(dp(96.0f), dp(34.0f)))) {
             m_activeTab = MainTab::SleepTimer;
         }
         ImGui::PopStyleColor();
-        ImGui::SameLine();
-    } else {
-        ImGui::Dummy(ImVec2(48.0f, 1.0f));
         ImGui::SameLine();
     }
 
     bool offline = st.offlineMode;
     ImGui::PushStyleColor(ImGuiCol_Button, offline ? ImVec4(0.55f, 0.25f, 0.20f, 0.7f) : ImVec4(0.15f, 0.45f, 0.25f, 0.7f));
-    if (m_icons.button("##top_net", offline ? "wifi_off" : "wifi", 22.0f, pal.textPrimary)) {
+    if (m_icons.button("##top_net", offline ? "wifi_off" : "wifi", dp(22.0f), pal.textPrimary)) {
         m_library.setOfflineMode(!offline);
         m_library.save();
     }
@@ -444,35 +465,57 @@ void AppUI::renderPlaylistsTab() {
     TemplatePalette pal = activePalette();
     auto playlists = m_library.playlistsCopy();
 
-    // Horizontal playlist selector chips
-    ImGui::BeginChild("##PlChips", ImVec2(0.0f, 46.0f), false, ImGuiWindowFlags_HorizontalScrollbar);
+    // Horizontal playlist selector chips + "..." playlist menu button + "+" create button
+    ImGui::BeginChild("##PlChips", ImVec2(0.0f, dp(48.0f)), false, ImGuiWindowFlags_HorizontalScrollbar);
+    handleTouchScroll(true);
+
     auto chipBtn = [&](const char* label, bool active) -> bool {
         ImGui::PushStyleColor(ImGuiCol_Button, active ? pal.accent : pal.bgCard);
-        bool clicked = ImGui::Button(label, ImVec2(0.0f, 36.0f));
+        bool clicked = ImGui::Button(label, ImVec2(0.0f, dp(38.0f)));
         ImGui::PopStyleColor();
         return clicked;
     };
 
-    if (chipBtn("Favoris##chip", m_showLikedOnlyView)) {
+    if (chipBtn("Favoris##chip", m_showLikedOnlyView) && !m_wasDragging) {
         m_showLikedOnlyView = true;
-        m_showOfflineOnlyView = false;
     }
     ImGui::SameLine();
+
     for (const auto& pl : playlists) {
-        bool sel = !m_showLikedOnlyView && !m_showOfflineOnlyView && (m_selectedPlaylistId == pl.id);
-        if (chipBtn((pl.name + "##chip_" + pl.id).c_str(), sel)) {
+        bool sel = !m_showLikedOnlyView && (m_selectedPlaylistId == pl.id);
+        if (chipBtn((pl.name + "##chip_" + pl.id).c_str(), sel) && !m_wasDragging) {
             m_showLikedOnlyView = false;
-            m_showOfflineOnlyView = false;
             m_selectedPlaylistId = pl.id;
+        }
+        // Long-press on playlist chip opens Playlist Menu
+        if (ImGui::IsItemActive() && !m_wasDragging) {
+            std::string key = "pl_" + pl.id;
+            if (m_holdTargetId != key) { m_holdTargetId = key; m_holdAccumSec = 0.0; }
+            m_holdAccumSec += ImGui::GetIO().DeltaTime;
+            if (m_holdAccumSec >= 0.45) {
+                m_menuPlId = pl.id;
+                m_openPlaylistMenu = true;
+                m_holdTargetId.clear();
+            }
         }
         ImGui::SameLine();
     }
-    if (ImGui::Button("+##new_pl_chip", ImVec2(38.0f, 36.0f))) {
+
+    if (!m_showLikedOnlyView && !m_selectedPlaylistId.empty()) {
+        if (ImGui::Button("...##pl_menu_btn", ImVec2(dp(42.0f), dp(38.0f))) && !m_wasDragging) {
+            m_menuPlId = m_selectedPlaylistId;
+            m_openPlaylistMenu = true;
+        }
+        ImGui::SameLine();
+    }
+
+    if (ImGui::Button("+##new_pl_chip", ImVec2(dp(42.0f), dp(38.0f))) && !m_wasDragging) {
         m_newPlNameBuf[0] = '\0';
         m_openCreatePlModal = true;
     }
     ImGui::EndChild();
 
+    ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##FilterTracks", "Filtrer les titres...", m_searchFilterBuf, sizeof(m_searchFilterBuf));
     std::string filterLower(m_searchFilterBuf);
     std::transform(filterLower.begin(), filterLower.end(), filterLower.begin(), ::tolower);
@@ -483,7 +526,6 @@ void AppUI::renderPlaylistsTab() {
 
     ImGui::Separator();
 
-    // Collect tracks to display
     struct DisplayItem { std::string plId; Track track; };
     std::vector<DisplayItem> items;
     if (m_showLikedOnlyView) {
@@ -502,7 +544,7 @@ void AppUI::renderPlaylistsTab() {
     }
 
     if (items.empty()) {
-        ImGui::Dummy(ImVec2(0.0f, 24.0f));
+        ImGui::Dummy(ImVec2(0.0f, dp(24.0f)));
         ImGui::TextDisabled("Aucun titre ici.");
         ImGui::TextDisabled("Allez dans 'Importer' pour ajouter des fichiers audio.");
         return;
@@ -523,10 +565,12 @@ void AppUI::renderPlaylistsTab() {
             ? ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.18f)
             : pal.bgCard);
 
-        ImGui::BeginChild("##TrackRow", ImVec2(0.0f, 64.0f), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::BeginChild("##TrackRow", ImVec2(0.0f, dp(70.0f)), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         float rowW = ImGui::GetContentRegionAvail().x;
+        float rowH = ImGui::GetContentRegionAvail().y;
 
-        m_icons.draw(platformIconKey(t.platform), 28.0f, isPlayingThis ? pal.accent : pal.textMuted);
+        ImGui::SetCursorPosY((rowH - dp(26.0f)) * 0.5f);
+        m_icons.draw(platformIconKey(t.platform), dp(26.0f), isPlayingThis ? pal.accent : pal.textMuted);
         ImGui::SameLine();
 
         ImGui::BeginGroup();
@@ -534,23 +578,38 @@ void AppUI::renderPlaylistsTab() {
         ImGui::TextDisabled("%s", normalizeUtf8Display(t.artist).c_str());
         ImGui::EndGroup();
 
-        if (ImGui::IsItemClicked()) {
+        // Tap to play, Hold (0.45s) to open Track Menu
+        if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && !m_wasDragging && m_holdAccumSec < 0.45) {
             playTrack(item.plId, t);
         }
+        if (ImGui::IsItemActive() && !m_wasDragging) {
+            std::string key = "tr_" + t.id;
+            if (m_holdTargetId != key) { m_holdTargetId = key; m_holdAccumSec = 0.0; }
+            m_holdAccumSec += ImGui::GetIO().DeltaTime;
+            if (m_holdAccumSec >= 0.45) {
+                m_menuTrackPlId = item.plId;
+                m_menuTrack = t;
+                m_openTrackMenu = true;
+                m_holdTargetId.clear();
+            }
+        }
 
-        ImGui::SameLine(std::max(140.0f, rowW - 108.0f));
-        if (m_icons.button("##like", t.liked ? "heart_filled" : "heart", 22.0f,
-                           t.liked ? pal.accent : pal.textMuted)) {
+        ImGui::SameLine(std::max(dp(150.0f), rowW - dp(122.0f)));
+        ImGui::SetCursorPosY((rowH - dp(34.0f)) * 0.5f);
+        if (m_icons.button("##like", t.liked ? "heart_filled" : "heart", dp(24.0f),
+                           t.liked ? pal.accent : pal.textMuted) && !m_wasDragging) {
             m_library.toggleTrackLike(item.plId, t.id);
             m_library.save();
         }
         ImGui::SameLine();
-        if (m_icons.button("##qadd", "queue", 22.0f, pal.textPrimary)) {
-            enqueueTrack(item.plId, t);
+        if (m_icons.button("##play", "play", dp(24.0f), pal.accent) && !m_wasDragging) {
+            playTrack(item.plId, t);
         }
         ImGui::SameLine();
-        if (m_icons.button("##play", "play", 24.0f, pal.accent)) {
-            playTrack(item.plId, t);
+        if (ImGui::Button("...##more", ImVec2(dp(38.0f), dp(34.0f))) && !m_wasDragging) {
+            m_menuTrackPlId = item.plId;
+            m_menuTrack = t;
+            m_openTrackMenu = true;
         }
 
         ImGui::EndChild();
@@ -561,24 +620,29 @@ void AppUI::renderPlaylistsTab() {
 
 void AppUI::renderImportTab() {
     TemplatePalette pal = activePalette();
+    ImGui::SetWindowFontScale(1.1f);
     ImGui::Text("Importer de la musique");
+    ImGui::SetWindowFontScale(1.0f);
     ImGui::Separator();
 
     ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
-    if (ImGui::Button("Choisir un fichier audio (Téléphone)", ImVec2(-1.0f, 48.0f))) {
+    if (ImGui::Button("Choisir un fichier audio (Téléphone)", ImVec2(-1.0f, dp(52.0f))) && !m_wasDragging) {
         if (m_bridge.requestPickAudioFile) m_bridge.requestPickAudioFile();
     }
     ImGui::PopStyleColor();
 
     ImGui::TextDisabled("Formats supportés nativement : MP3, WAV, FLAC");
-    ImGui::Dummy(ImVec2(0.0f, 12.0f));
+    ImGui::Dummy(ImVec2(0.0f, dp(12.0f)));
 
     ImGui::Text("Ou ajouter par chemin local :");
+    ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##ManPath", "/sdcard/Music/song.mp3", m_manualPathBuf, sizeof(m_manualPathBuf));
+    ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##ManTitle", "Titre (optionnel)", m_manualTitleBuf, sizeof(m_manualTitleBuf));
+    ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##ManArtist", "Artiste (optionnel)", m_manualArtistBuf, sizeof(m_manualArtistBuf));
 
-    if (ImGui::Button("Ajouter à la playlist sélectionnée", ImVec2(-1.0f, 44.0f))) {
+    if (ImGui::Button("Ajouter à la playlist sélectionnée", ImVec2(-1.0f, dp(48.0f))) && !m_wasDragging) {
         if (m_manualPathBuf[0] != '\0') {
             std::string targetPl = m_selectedPlaylistId;
             if (targetPl.empty()) {
@@ -596,8 +660,8 @@ void AppUI::renderImportTab() {
         }
     }
 
-    ImGui::Dummy(ImVec2(0.0f, 16.0f));
-    if (ImGui::Button("+ Créer une nouvelle playlist", ImVec2(-1.0f, 44.0f))) {
+    ImGui::Dummy(ImVec2(0.0f, dp(14.0f)));
+    if (ImGui::Button("+ Créer une nouvelle playlist", ImVec2(-1.0f, dp(48.0f))) && !m_wasDragging) {
         m_newPlNameBuf[0] = '\0';
         m_openCreatePlModal = true;
     }
@@ -605,9 +669,11 @@ void AppUI::renderImportTab() {
 
 void AppUI::renderQueueTab() {
     TemplatePalette pal = activePalette();
+    ImGui::SetWindowFontScale(1.1f);
     ImGui::Text("File d'attente (%zu)", m_queue.size());
+    ImGui::SetWindowFontScale(1.0f);
     ImGui::SameLine();
-    if (ImGui::SmallButton("Vider")) {
+    if (ImGui::Button("Vider", ImVec2(dp(76.0f), dp(34.0f)))) {
         m_queue.clear();
         m_queueIndex = -1;
     }
@@ -622,7 +688,8 @@ void AppUI::renderQueueTab() {
         ImGui::PushID(static_cast<int>(i));
         bool current = (static_cast<int>(i) == m_queueIndex);
         if (current) ImGui::PushStyleColor(ImGuiCol_Text, pal.accent);
-        if (ImGui::Selectable((m_queue[i].track.title + " - " + m_queue[i].track.artist).c_str(), current, 0, ImVec2(0.0f, 40.0f))) {
+        if (ImGui::Selectable((m_queue[i].track.title + " - " + m_queue[i].track.artist).c_str(),
+                              current, 0, ImVec2(0.0f, dp(44.0f))) && !m_wasDragging) {
             m_queueIndex = static_cast<int>(i);
             m_playingFromQueue = true;
             playTrack(m_queue[i].playlistId, m_queue[i].track);
@@ -638,9 +705,9 @@ void AppUI::renderSleepTimerTab() {
     auto& sleep = st.sleepTimer;
     bool changed = false;
 
-    m_icons.draw("history", 24.0f, pal.accent);
+    m_icons.draw("history", dp(24.0f), pal.accent);
     ImGui::SameLine();
-    ImGui::SetWindowFontScale(1.15f);
+    ImGui::SetWindowFontScale(1.12f);
     ImGui::Text("Pause Automatique (Sleep Timer)");
     ImGui::SetWindowFontScale(1.0f);
     ImGui::Separator();
@@ -658,11 +725,11 @@ void AppUI::renderSleepTimerTab() {
         ImGui::TextDisabled("Statut : Inactif");
     }
 
-    ImGui::Dummy(ImVec2(0.0f, 8.0f));
+    ImGui::Dummy(ImVec2(0.0f, dp(6.0f)));
 
-    // Option 1: Stop after duration (toggleable independently)
+    // Option 1: Countdown duration
     ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bgCard);
-    ImGui::BeginChild("##SleepDurCard", ImVec2(0.0f, 155.0f), true);
+    ImGui::BeginChild("##SleepDurCard", ImVec2(0.0f, dp(165.0f)), true, ImGuiWindowFlags_NoScrollbar);
     if (ImGui::Checkbox("Option 1 : Arrêter après une durée", &sleep.durationEnabled)) {
         changed = true;
         if (sleep.durationEnabled) {
@@ -671,6 +738,7 @@ void AppUI::renderSleepTimerTab() {
     }
     if (sleep.durationEnabled) {
         ImGui::Text("Durée : %d min", sleep.durationMinutes);
+        ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::SliderInt("##SleepMinSlider", &sleep.durationMinutes, 1, 240, "%d min")) {
             changed = true;
             m_sleepRemainingSec = static_cast<double>(sleep.durationMinutes) * 60.0;
@@ -679,7 +747,7 @@ void AppUI::renderSleepTimerTab() {
         for (int p : presets) {
             char lbl[16];
             std::snprintf(lbl, sizeof(lbl), "%dm##sp_%d", p, p);
-            if (ImGui::Button(lbl, ImVec2(52.0f, 34.0f))) {
+            if (ImGui::Button(lbl, ImVec2(dp(56.0f), dp(36.0f)))) {
                 sleep.durationMinutes = p;
                 m_sleepRemainingSec = static_cast<double>(p) * 60.0;
                 changed = true;
@@ -693,35 +761,35 @@ void AppUI::renderSleepTimerTab() {
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
-    ImGui::Dummy(ImVec2(0.0f, 6.0f));
+    ImGui::Dummy(ImVec2(0.0f, dp(6.0f)));
 
-    // Option 2: Stop at exact clock time (toggleable independently)
+    // Option 2: Exact clock time
     ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bgCard);
-    ImGui::BeginChild("##SleepClockCard", ImVec2(0.0f, 145.0f), true);
+    ImGui::BeginChild("##SleepClockCard", ImVec2(0.0f, dp(145.0f)), true, ImGuiWindowFlags_NoScrollbar);
     if (ImGui::Checkbox("Option 2 : Arrêter à une heure précise", &sleep.clockEnabled)) {
         changed = true;
     }
     if (sleep.clockEnabled) {
-        ImGui::SetWindowFontScale(1.3f);
+        ImGui::SetWindowFontScale(1.25f);
         ImGui::Text("Heure cible : %02d:%02d", sleep.clockHour, sleep.clockMinute);
         ImGui::SetWindowFontScale(1.0f);
 
-        if (ImGui::Button("-1h", ImVec2(54.0f, 36.0f))) { sleep.clockHour = (sleep.clockHour + 23) % 24; changed = true; }
+        if (ImGui::Button("-1h", ImVec2(dp(56.0f), dp(38.0f)))) { sleep.clockHour = (sleep.clockHour + 23) % 24; changed = true; }
         ImGui::SameLine();
-        if (ImGui::Button("+1h", ImVec2(54.0f, 36.0f))) { sleep.clockHour = (sleep.clockHour + 1) % 24; changed = true; }
+        if (ImGui::Button("+1h", ImVec2(dp(56.0f), dp(38.0f)))) { sleep.clockHour = (sleep.clockHour + 1) % 24; changed = true; }
         ImGui::SameLine();
-        if (ImGui::Button("-5m", ImVec2(54.0f, 36.0f))) { sleep.clockMinute = (sleep.clockMinute + 55) % 60; changed = true; }
+        if (ImGui::Button("-5m", ImVec2(dp(56.0f), dp(38.0f)))) { sleep.clockMinute = (sleep.clockMinute + 55) % 60; changed = true; }
         ImGui::SameLine();
-        if (ImGui::Button("+5m", ImVec2(54.0f, 36.0f))) { sleep.clockMinute = (sleep.clockMinute + 5) % 60; changed = true; }
+        if (ImGui::Button("+5m", ImVec2(dp(56.0f), dp(38.0f)))) { sleep.clockMinute = (sleep.clockMinute + 5) % 60; changed = true; }
         ImGui::SameLine();
-        if (ImGui::Button("+1m", ImVec2(54.0f, 36.0f))) { sleep.clockMinute = (sleep.clockMinute + 1) % 60; changed = true; }
+        if (ImGui::Button("+1m", ImVec2(dp(56.0f), dp(38.0f)))) { sleep.clockMinute = (sleep.clockMinute + 1) % 60; changed = true; }
     } else {
         ImGui::TextDisabled("Désactivée (optionnelle)");
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
-    ImGui::Dummy(ImVec2(0.0f, 6.0f));
+    ImGui::Dummy(ImVec2(0.0f, dp(6.0f)));
     if (ImGui::Checkbox("Fondu audio (3s) avant la pause", &sleep.fadeOutOnStop)) {
         changed = true;
     }
@@ -733,20 +801,21 @@ void AppUI::renderSleepTimerTab() {
 }
 
 void AppUI::renderSettingsTab() {
-    TemplatePalette pal = activePalette();
     AppSettings st = m_library.settings();
     bool changed = false;
 
+    ImGui::SetWindowFontScale(1.1f);
     ImGui::Text("Paramètres");
+    ImGui::SetWindowFontScale(1.0f);
     ImGui::Separator();
 
-    // Theme selector
     const char* tplNames[] = {
         "YouTube Music", "Spotify", "TikTok", "Minimal",
         "Neon Night", "Cyber Mint", "Sunset Synth", "Emerald Dark"
     };
     int curTpl = static_cast<int>(st.activeTemplate);
-    if (ImGui::Combo("Thème", &curTpl, tplNames, 8)) {
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::Combo("##ThemeCombo", &curTpl, tplNames, 8)) {
         st.activeTemplate = static_cast<GuiTemplate>(curTpl);
         st.activeCustomThemeIndex = -1;
         changed = true;
@@ -772,7 +841,7 @@ void AppUI::renderSettingsTab() {
     if (changed) {
         m_library.updateSettings(st);
         m_library.save();
-        applyPaletteStyle(activePalette());
+        applyPaletteStyle(activePalette(), m_dp);
         m_player.setAudioMixer(st.preampDb, st.balance, st.stereoWidth, st.monoMix, st.softLimiter);
     }
 }
@@ -780,10 +849,13 @@ void AppUI::renderSettingsTab() {
 void AppUI::renderMiniPlayerBar() {
     TemplatePalette pal = activePalette();
     float availW = ImGui::GetContentRegionAvail().x;
+    float availH = ImGui::GetContentRegionAvail().y;
 
+    float artSz = dp(46.0f);
+    ImGui::SetCursorPosY((availH - artSz) * 0.5f);
     ImTextureID art = m_coverTexture.isValid() ? m_coverTexture.imguiId() : m_defaultCoverTexture.imguiId();
     if (art) {
-        ImGui::Image(art, ImVec2(48.0f, 48.0f));
+        ImGui::Image(art, ImVec2(artSz, artSz));
         if (ImGui::IsItemClicked()) m_focusPlayerOpen = true;
         ImGui::SameLine();
     }
@@ -794,12 +866,14 @@ void AppUI::renderMiniPlayerBar() {
     ImGui::EndGroup();
     if (ImGui::IsItemClicked()) m_focusPlayerOpen = true;
 
-    ImGui::SameLine(std::max(160.0f, availW - 92.0f));
-    if (m_icons.button("##mini_pp", m_player.isPlaying() ? "pause" : "play", 28.0f, pal.accent)) {
+    ImGui::SameLine(std::max(dp(180.0f), availW - dp(86.0f)));
+    ImGui::SetCursorPosY((availH - dp(36.0f)) * 0.5f);
+    if (m_icons.button("##mini_pp", m_player.isPlaying() ? "pause" : "play", dp(28.0f), pal.accent)) {
         m_player.togglePlayPause();
     }
     ImGui::SameLine();
-    if (m_icons.button("##mini_next", "next", 24.0f, pal.textPrimary)) {
+    ImGui::SetCursorPosY((availH - dp(32.0f)) * 0.5f);
+    if (m_icons.button("##mini_next", "next", dp(24.0f), pal.textPrimary)) {
         playNext();
     }
 }
@@ -807,7 +881,7 @@ void AppUI::renderMiniPlayerBar() {
 void AppUI::renderBottomNav() {
     TemplatePalette pal = activePalette();
     float availW = ImGui::GetContentRegionAvail().x;
-    float btnW = std::max(48.0f, (availW - 24.0f) / 5.0f);
+    float colW = availW / 5.0f;
 
     struct NavItem { MainTab tab; const char* icon; const char* label; };
     const NavItem items[] = {
@@ -818,20 +892,25 @@ void AppUI::renderBottomNav() {
         { MainTab::Settings,   "settings", "Réglages" }
     };
 
+    float iconSz = dp(22.0f);
+    float btnSz = iconSz + dp(8.0f);
+    float startY = ImGui::GetCursorPosY();
+
     for (int i = 0; i < 5; ++i) {
-        if (i > 0) ImGui::SameLine();
         bool active = (m_activeTab == items[i].tab);
         ImVec4 col = active ? pal.accent : pal.textMuted;
-        ImGui::BeginGroup();
-        if (m_icons.button(("##nav_" + std::to_string(i)).c_str(), items[i].icon, 24.0f, col)) {
+        float colX = colW * static_cast<float>(i);
+
+        ImGui::SetCursorPos(ImVec2(colX + (colW - btnSz) * 0.5f, startY));
+        if (m_icons.button(("##nav_" + std::to_string(i)).c_str(), items[i].icon, iconSz, col)) {
             m_activeTab = items[i].tab;
         }
+
+        ImGui::SetWindowFontScale(0.82f);
+        float txtW = ImGui::CalcTextSize(items[i].label).x;
+        ImGui::SetCursorPos(ImVec2(colX + (colW - txtW) * 0.5f, startY + btnSz + dp(2.0f)));
         ImGui::TextColored(col, "%s", items[i].label);
-        ImGui::EndGroup();
-        if (i < 4) {
-            float used = ImGui::GetItemRectSize().x;
-            if (btnW > used) { ImGui::SameLine(); ImGui::Dummy(ImVec2(btnW - used, 1.0f)); }
-        }
+        ImGui::SetWindowFontScale(1.0f);
     }
 }
 
@@ -843,13 +922,13 @@ void AppUI::renderPhoneFocusPlayer() {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.12f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1, 1, 1, 0.22f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 18.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, dp(18.0f));
 
-    if (ImGui::Button("v##mob_close", ImVec2(40.0f, 36.0f))) {
+    if (ImGui::Button("v##mob_close", ImVec2(dp(44.0f), dp(38.0f)))) {
         m_focusPlayerOpen = false;
     }
-    ImGui::SameLine(std::max(80.0f, availW - 44.0f));
-    if (m_icons.button("##mob_qbtn", "queue", 22.0f, m_mobileFocusQueue ? pal.accent : pal.textPrimary)) {
+    ImGui::SameLine(std::max(dp(100.0f), availW - dp(48.0f)));
+    if (m_icons.button("##mob_qbtn", "queue", dp(24.0f), m_mobileFocusQueue ? pal.accent : pal.textPrimary)) {
         m_mobileFocusQueue = !m_mobileFocusQueue;
     }
 
@@ -859,10 +938,10 @@ void AppUI::renderPhoneFocusPlayer() {
     else if (m_mobQueueAnim > tgtMQ) m_mobQueueAnim = std::max(0.0f, m_mobQueueAnim - mqStep);
     float easedMQ = easeOutCubic(m_mobQueueAnim);
 
-    float bottomY = std::max(220.0f, totalH - 210.0f);
-    float topAreaH = 44.0f;
-    float mediaMaxH = std::max(140.0f, bottomY - topAreaH - 12.0f);
-    float mediaMaxW = std::max(140.0f, availW - 24.0f);
+    float bottomY = std::max(dp(220.0f), totalH - dp(215.0f));
+    float topAreaH = dp(46.0f);
+    float mediaMaxH = std::max(dp(140.0f), bottomY - topAreaH - dp(12.0f));
+    float mediaMaxW = std::max(dp(140.0f), availW - dp(28.0f));
 
     ImTextureID texId = m_coverTexture.isValid() ? m_coverTexture.imguiId() : m_defaultCoverTexture.imguiId();
     float drawSz = std::min(mediaMaxW, mediaMaxH);
@@ -870,23 +949,22 @@ void AppUI::renderPhoneFocusPlayer() {
     ImGui::SetCursorPosY(topAreaH + (mediaMaxH - drawSz) * 0.5f);
     if (texId) ImGui::Image(texId, ImVec2(drawSz, drawSz));
 
-    float padX = 14.0f;
-    float innerW = std::max(120.0f, availW - padX * 2.0f);
+    float padX = dp(14.0f);
+    float innerW = std::max(dp(120.0f), availW - padX * 2.0f);
 
     ImGui::SetCursorPos(ImVec2(padX, bottomY));
-    ImGui::SetWindowFontScale(1.25f);
+    ImGui::SetWindowFontScale(1.22f);
     ImGui::Text("%s", m_hasCurrentTrack ? normalizeUtf8Display(m_currentTrack.title).c_str() : "Aucune lecture");
     ImGui::SetWindowFontScale(1.0f);
     ImGui::SetCursorPosX(padX);
     ImGui::TextDisabled("%s", m_hasCurrentTrack ? normalizeUtf8Display(m_currentTrack.artist).c_str() : "");
 
-    // Seek bar
     double pos = m_player.positionSeconds();
     double dur = m_player.durationSeconds();
     float frac = (dur > 0.1) ? std::clamp(static_cast<float>(pos / dur), 0.0f, 1.0f) : 0.0f;
-    ImGui::SetCursorPos(ImVec2(padX, bottomY + 60.0f));
+    ImGui::SetCursorPos(ImVec2(padX, bottomY + dp(60.0f)));
     ImVec2 seekMin = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton("##MobSeek", ImVec2(innerW, 24.0f));
+    ImGui::InvisibleButton("##MobSeek", ImVec2(innerW, dp(28.0f)));
     bool sAct = ImGui::IsItemActive();
     if ((sAct || ImGui::IsItemClicked()) && dur > 0.1) {
         float nf = std::clamp((ImGui::GetIO().MousePos.x - seekMin.x) / std::max(1.0f, innerW), 0.0f, 1.0f);
@@ -894,57 +972,56 @@ void AppUI::renderPhoneFocusPlayer() {
         frac = nf;
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    float sy = seekMin.y + 12.0f;
-    dl->AddRectFilled(ImVec2(seekMin.x, sy - 2.0f), ImVec2(seekMin.x + innerW, sy + 2.0f), ImGui::GetColorU32(ImVec4(1, 1, 1, 0.22f)));
-    dl->AddRectFilled(ImVec2(seekMin.x, sy - 2.0f), ImVec2(seekMin.x + innerW * frac, sy + 2.0f), ImGui::GetColorU32(pal.accent));
-    dl->AddCircleFilled(ImVec2(seekMin.x + innerW * frac, sy), sAct ? 9.0f : 7.0f, ImGui::GetColorU32(pal.accent));
+    float sy = seekMin.y + dp(14.0f);
+    dl->AddRectFilled(ImVec2(seekMin.x, sy - dp(2.0f)), ImVec2(seekMin.x + innerW, sy + dp(2.0f)), ImGui::GetColorU32(ImVec4(1, 1, 1, 0.22f)));
+    dl->AddRectFilled(ImVec2(seekMin.x, sy - dp(2.0f)), ImVec2(seekMin.x + innerW * frac, sy + dp(2.0f)), ImGui::GetColorU32(pal.accent));
+    dl->AddCircleFilled(ImVec2(seekMin.x + innerW * frac, sy), sAct ? dp(9.0f) : dp(7.0f), ImGui::GetColorU32(pal.accent));
 
-    ImGui::SetCursorPos(ImVec2(padX, bottomY + 86.0f));
+    ImGui::SetCursorPos(ImVec2(padX, bottomY + dp(90.0f)));
     ImGui::TextDisabled("%s", formatTime(pos).c_str());
     std::string durStr = dur > 0.1 ? formatTime(dur) : "--:--";
     float durW = ImGui::CalcTextSize(durStr.c_str()).x;
-    ImGui::SetCursorPos(ImVec2(padX + innerW - durW, bottomY + 86.0f));
+    ImGui::SetCursorPos(ImVec2(padX + innerW - durW, bottomY + dp(90.0f)));
     ImGui::TextDisabled("%s", durStr.c_str());
 
-    // 5 transport buttons
-    float ctrlCenterY = bottomY + 144.0f;
-    float g = std::max(8.0f, (availW - 210.0f) / 6.0f);
-    float shufCX = g + 16.0f;
-    float prevCX = g + 32.0f + g + 20.0f;
-    float playCX = g + 32.0f + g + 40.0f + g + 34.0f;
-    float nextCX = playCX + 34.0f + g + 20.0f;
-    float repCX  = availW - g - 16.0f;
+    float ctrlCenterY = bottomY + dp(152.0f);
+    float g = std::max(dp(8.0f), (availW - dp(210.0f)) / 6.0f);
+    float shufCX = g + dp(16.0f);
+    float prevCX = g + dp(32.0f) + g + dp(20.0f);
+    float playCX = g + dp(32.0f) + g + dp(40.0f) + g + dp(34.0f);
+    float nextCX = playCX + dp(34.0f) + g + dp(20.0f);
+    float repCX  = availW - g - dp(16.0f);
 
     auto mobIconBtn = [&](const char* id, float cxBtn, const char* icon, float iconSz, ImVec4 tint) -> bool {
-        float btnSz = iconSz + 14.0f;
+        float btnSz = iconSz + dp(14.0f);
         ImGui::SetCursorPos(ImVec2(cxBtn - btnSz * 0.5f, ctrlCenterY - btnSz * 0.5f));
         return m_icons.button(id, icon, iconSz, tint);
     };
 
-    if (mobIconBtn("##mob_shuf", shufCX, "shuffle", 22.0f, m_shuffle ? pal.accent : pal.textMuted)) {
+    if (mobIconBtn("##mob_shuf", shufCX, "shuffle", dp(24.0f), m_shuffle ? pal.accent : pal.textMuted)) {
         m_shuffle = !m_shuffle;
         AppSettings st = m_library.settings();
         st.shuffle = m_shuffle;
         m_library.updateSettings(st);
         m_library.save();
     }
-    if (mobIconBtn("##mob_prev", prevCX, "prev", 30.0f, pal.textPrimary)) playPrev();
+    if (mobIconBtn("##mob_prev", prevCX, "prev", dp(30.0f), pal.textPrimary)) playPrev();
 
-    float playBtnSz = 64.0f;
+    float playBtnSz = dp(66.0f);
     ImGui::SetCursorPos(ImVec2(playCX - playBtnSz * 0.5f, ctrlCenterY - playBtnSz * 0.5f));
     ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentHover);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 32.0f);
-    if (m_icons.button("##mob_pp", m_player.isPlaying() ? "pause" : "play", 32.0f, ImVec4(1, 1, 1, 1))) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, dp(33.0f));
+    if (m_icons.button("##mob_pp", m_player.isPlaying() ? "pause" : "play", dp(34.0f), ImVec4(1, 1, 1, 1))) {
         m_player.togglePlayPause();
     }
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(2);
 
-    if (mobIconBtn("##mob_next", nextCX, "next", 30.0f, pal.textPrimary)) playNext();
+    if (mobIconBtn("##mob_next", nextCX, "next", dp(30.0f), pal.textPrimary)) playNext();
 
     const char* repIcon = (m_repeatMode == 1) ? "repeat_one" : (m_repeatMode == 2 ? "repeat_all" : "repeat");
-    if (mobIconBtn("##mob_rep", repCX, repIcon, 22.0f, m_repeatMode > 0 ? pal.accent : pal.textMuted)) {
+    if (mobIconBtn("##mob_rep", repCX, repIcon, dp(24.0f), m_repeatMode > 0 ? pal.accent : pal.textMuted)) {
         m_repeatMode = (m_repeatMode + 1) % 3;
         AppSettings st = m_library.settings();
         st.repeatMode = m_repeatMode;
@@ -955,12 +1032,12 @@ void AppUI::renderPhoneFocusPlayer() {
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(3);
 
-    // Slide-in queue overlay inside phone focus player
     if (m_mobQueueAnim > 0.01f) {
-        float qH = (totalH - 60.0f) * easedMQ;
-        ImGui::SetCursorPos(ImVec2(8.0f, totalH - qH));
+        float qH = (totalH - dp(60.0f)) * easedMQ;
+        ImGui::SetCursorPos(ImVec2(dp(8.0f), totalH - qH));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(pal.bgSidebar.x, pal.bgSidebar.y, pal.bgSidebar.z, 0.96f));
-        ImGui::BeginChild("##MobFocusQueue", ImVec2(availW - 16.0f, qH), true);
+        ImGui::BeginChild("##MobFocusQueue", ImVec2(availW - dp(16.0f), qH), true, ImGuiWindowFlags_NoScrollWithMouse);
+        handleTouchScroll(false);
         renderQueueTab();
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -972,10 +1049,12 @@ void AppUI::renderCreatePlaylistModal() {
         ImGui::OpenPopup("###CreatePlModal");
         m_openCreatePlModal = false;
     }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("###CreatePlModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
         ImGui::Text("Nouvelle Playlist");
+        ImGui::SetNextItemWidth(dp(260.0f));
         ImGui::InputTextWithHint("##PlName", "Nom de la playlist", m_newPlNameBuf, sizeof(m_newPlNameBuf));
-        if (ImGui::Button("Créer", ImVec2(110.0f, 38.0f))) {
+        if (ImGui::Button("Créer", ImVec2(dp(124.0f), dp(42.0f)))) {
             if (m_newPlNameBuf[0] != '\0') {
                 m_selectedPlaylistId = m_library.createPlaylist(m_newPlNameBuf, Platform::Local);
                 m_library.save();
@@ -983,7 +1062,106 @@ void AppUI::renderCreatePlaylistModal() {
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Annuler", ImVec2(110.0f, 38.0f))) {
+        if (ImGui::Button("Annuler", ImVec2(dp(124.0f), dp(42.0f)))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void AppUI::renderTrackMenuModal() {
+    if (m_openTrackMenu) {
+        ImGui::OpenPopup("###TrackMenuModal");
+        m_openTrackMenu = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("###TrackMenuModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+        ImGui::Text("%s", normalizeUtf8Display(m_menuTrack.title).c_str());
+        ImGui::Separator();
+
+        float w = dp(260.0f);
+        float h = dp(44.0f);
+        if (ImGui::Button("Lire maintenant", ImVec2(w, h))) {
+            playTrack(m_menuTrackPlId, m_menuTrack);
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::Button("Ajouter à la file", ImVec2(w, h))) {
+            enqueueTrack(m_menuTrackPlId, m_menuTrack);
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::Button(m_menuTrack.liked ? "Retirer des favoris" : "Ajouter aux favoris", ImVec2(w, h))) {
+            m_library.toggleTrackLike(m_menuTrackPlId, m_menuTrack.id);
+            m_library.save();
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::Button("Supprimer de la playlist", ImVec2(w, h))) {
+            m_library.removeTrackFromPlaylist(m_menuTrackPlId, m_menuTrack.id);
+            m_library.save();
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::Button("Fermer", ImVec2(w, h))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void AppUI::renderPlaylistMenuModal() {
+    if (m_openPlaylistMenu) {
+        ImGui::OpenPopup("###PlaylistMenuModal");
+        m_openPlaylistMenu = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("###PlaylistMenuModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+        auto pl = m_library.getPlaylist(m_menuPlId);
+        ImGui::Text("%s", pl ? pl->name.c_str() : "Playlist");
+        ImGui::Separator();
+
+        float w = dp(260.0f);
+        float h = dp(44.0f);
+        if (ImGui::Button("Renommer", ImVec2(w, h))) {
+            if (pl) std::snprintf(m_renamePlBuf, sizeof(m_renamePlBuf), "%s", pl->name.c_str());
+            m_openRenamePlModal = true;
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::Button((pl && pl->favorite) ? "Retirer des favorites" : "Mettre en favorite", ImVec2(w, h))) {
+            m_library.togglePlaylistFavorite(m_menuPlId);
+            m_library.save();
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::Button("Supprimer la playlist", ImVec2(w, h))) {
+            m_library.deletePlaylist(m_menuPlId);
+            m_library.save();
+            auto sums = m_library.playlistSummaries();
+            m_selectedPlaylistId = sums.empty() ? "" : sums.front().id;
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::Button("Fermer", ImVec2(w, h))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void AppUI::renderRenamePlaylistModal() {
+    if (m_openRenamePlModal) {
+        ImGui::OpenPopup("###RenamePlModal");
+        m_openRenamePlModal = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("###RenamePlModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+        ImGui::Text("Renommer la playlist");
+        ImGui::SetNextItemWidth(dp(260.0f));
+        ImGui::InputText("##RenamePlInput", m_renamePlBuf, sizeof(m_renamePlBuf));
+        if (ImGui::Button("Valider", ImVec2(dp(124.0f), dp(42.0f)))) {
+            if (m_renamePlBuf[0] != '\0') {
+                m_library.renamePlaylist(m_menuPlId, m_renamePlBuf);
+                m_library.save();
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Annuler", ImVec2(dp(124.0f), dp(42.0f)))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

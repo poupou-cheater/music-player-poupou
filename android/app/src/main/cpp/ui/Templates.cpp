@@ -135,22 +135,24 @@ TemplatePalette paletteFromCustom(const CustomTheme& ct) {
     };
 }
 
-void applyTemplateStyle(GuiTemplate tpl) {
-    applyPaletteStyle(getTemplatePalette(tpl));
+void applyTemplateStyle(GuiTemplate tpl, float dp) {
+    applyPaletteStyle(getTemplatePalette(tpl), dp);
 }
 
-void applyPaletteStyle(const TemplatePalette& p) {
+void applyPaletteStyle(const TemplatePalette& p, float dp) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = p.rounding;
-    s.ChildRounding = p.rounding;
-    s.FrameRounding = p.rounding;
-    s.PopupRounding = p.rounding;
-    s.GrabRounding = p.rounding;
-    s.TabRounding = p.rounding;
-    s.FramePadding = ImVec2(12.0f, 9.0f);
-    s.ItemSpacing = ImVec2(10.0f, 8.0f);
-    s.TouchExtraPadding = ImVec2(4.0f, 4.0f);
-    s.ScrollbarSize = 14.0f;
+    s = ImGuiStyle(); // Reset before applying scaled values
+    s.WindowRounding = p.rounding * dp;
+    s.ChildRounding = p.rounding * dp;
+    s.FrameRounding = p.rounding * dp;
+    s.PopupRounding = p.rounding * dp;
+    s.GrabRounding = p.rounding * dp;
+    s.TabRounding = p.rounding * dp;
+    s.FramePadding = ImVec2(12.0f * dp, 10.0f * dp);
+    s.ItemSpacing = ImVec2(8.0f * dp, 8.0f * dp);
+    s.TouchExtraPadding = ImVec2(4.0f * dp, 4.0f * dp);
+    s.ScrollbarSize = 6.0f * dp;
+    s.GrabMinSize = 20.0f * dp;
     s.WindowBorderSize = 0.0f;
     s.ChildBorderSize = 1.0f;
     s.FrameBorderSize = 1.0f;

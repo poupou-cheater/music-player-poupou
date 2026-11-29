@@ -9,7 +9,6 @@
 #include <functional>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 enum class MainTab {
@@ -35,17 +34,19 @@ public:
     AppUI(IconStore& icons, LibraryManager& library, MediaPlayer& player, PlatformBridge bridge);
     ~AppUI();
 
-    void init();
+    void init(float dp = 2.5f);
     void shutdown();
     void update(double dtSeconds);
-    void render(float safeTopPx, float safeBottomPx);
+    void render(float dp, float safeTopPx, float safeBottomPx);
 
-    // Called from JNI when user picks a local audio file via Android SAF
     void onLocalFilePicked(const std::string& filePath, const std::string& displayName);
 
     TemplatePalette activePalette() const;
 
 private:
+    float dp(float logicalPx) const { return logicalPx * m_dp; }
+    void handleTouchScroll(bool horizontal = false);
+
     void renderTopBar();
     void renderPlaylistsTab();
     void renderImportTab();
@@ -56,6 +57,9 @@ private:
     void renderMiniPlayerBar();
     void renderPhoneFocusPlayer();
     void renderCreatePlaylistModal();
+    void renderTrackMenuModal();
+    void renderPlaylistMenuModal();
+    void renderRenamePlaylistModal();
 
     void playTrack(const std::string& playlistId, const Track& track);
     void enqueueTrack(const std::string& playlistId, const Track& track);
@@ -65,7 +69,6 @@ private:
     void loadCoverImage(const std::string& path);
     void createDefaultCover();
     void updateSleepTimer(double dtSeconds);
-    void resetSleepTimerCountdown();
     std::string sleepTimerStatusText() const;
 
     IconStore& m_icons;
@@ -73,10 +76,12 @@ private:
     MediaPlayer& m_player;
     PlatformBridge m_bridge;
 
+    float m_dp = 2.5f;
+    float m_appliedStyleDp = 0.0f;
+
     MainTab m_activeTab = MainTab::Playlists;
     std::string m_selectedPlaylistId;
     bool m_showLikedOnlyView = false;
-    bool m_showOfflineOnlyView = false;
 
     // Playback & Queue
     std::string m_currentPlaylistId;
@@ -95,23 +100,38 @@ private:
     bool m_mobileFocusQueue = false;
     float m_mobQueueAnim = 0.0f;
 
+    // Touch gesture helpers (long-press hold & drag-to-scroll guard)
+    bool m_wasDragging = false;
+    std::string m_holdTargetId;
+    double m_holdAccumSec = 0.0;
+
     // Sleep Timer runtime state
     double m_sleepRemainingSec = 0.0;
     bool m_sleepWasEnabled = false;
     bool m_sleepPrevDurEnabled = false;
     int m_sleepPrevDurMin = 30;
-    int m_lastClockTriggerKey = -1; // YYYYMMDDHHMM guard so clock only triggers once per minute
+    int m_lastClockTriggerKey = -1;
 
     // Textures
     GLTexture m_coverTexture;
     GLTexture m_defaultCoverTexture;
     std::string m_loadedCoverPath;
 
-    // Create Playlist modal
+    // Modals (Mobile-friendly popups instead of right-click)
     bool m_openCreatePlModal = false;
     char m_newPlNameBuf[128]{};
 
-    // Manual local path input
+    bool m_openTrackMenu = false;
+    std::string m_menuTrackPlId;
+    Track m_menuTrack;
+
+    bool m_openPlaylistMenu = false;
+    std::string m_menuPlId;
+
+    bool m_openRenamePlModal = false;
+    char m_renamePlBuf[128]{};
+
+    // Inputs
     char m_manualPathBuf[512]{};
     char m_manualTitleBuf[128]{};
     char m_manualArtistBuf[128]{};

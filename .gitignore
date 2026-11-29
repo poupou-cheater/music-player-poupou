@@ -14,3 +14,14 @@ data/
 downloads/
 cache/
 dist/
+
+# Android / Gradle / NDK
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+*.iml
+*.apk
+*.aab

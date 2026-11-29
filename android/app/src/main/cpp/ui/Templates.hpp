@@ -19,5 +19,5 @@ struct TemplatePalette {
 
 TemplatePalette getTemplatePalette(GuiTemplate tpl);
 TemplatePalette paletteFromCustom(const CustomTheme& ct);
-void applyTemplateStyle(GuiTemplate tpl);
-void applyPaletteStyle(const TemplatePalette& p);
+void applyTemplateStyle(GuiTemplate tpl, float dp = 1.0f);
+void applyPaletteStyle(const TemplatePalette& p, float dp = 1.0f);

@@ -3,8 +3,11 @@ package com.streampulse.app
 import android.app.NativeActivity
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.View
+import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import java.io.File
 import java.io.FileOutputStream
@@ -18,9 +21,21 @@ class MainActivity : NativeActivity() {
     }
 
     private external fun nativeOnFilePicked(path: String, displayName: String)
+    private external fun nativeOnInsetsChanged(topPx: Int, bottomPx: Int)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val decor = window.decorView
+        decor.setOnApplyWindowInsetsListener { _: View, insets: WindowInsets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                nativeOnInsetsChanged(sys.top, sys.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                nativeOnInsetsChanged(insets.systemWindowInsetTop, insets.systemWindowInsetBottom)
+            }
+            insets
+        }
     }
 
     fun pickAudioFile() {
