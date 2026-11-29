@@ -192,9 +192,10 @@ struct AppSettings {
     bool muted = false;
     bool shuffle = false;
     int repeatMode = 0; // 0 = None, 1 = Repeat Same, 2 = Repeat Queue
-    int viewMode = 0; // 0 = Liste, 1 = Grandes Cartes
+    int viewMode = 0; // 0 = Liste, 1 = Grandes Cartes, 2 = Compact
     float uiScale = 1.0f;
     std::string selectedPlaylistId;
+    long long lastCacheCleanupEpoch = 0;
     AudioPreset audioPreset = AudioPreset::YouTubeMusic;
     std::array<float, 5> eqGainsDb = { 2.0f, 1.0f, 0.0f, 1.5f, 1.0f };
     int activeCustomAudioIndex = -1;
@@ -204,6 +205,7 @@ struct AppSettings {
     float stereoWidth = 1.0f;
     bool monoMix = false;
     bool softLimiter = true;
+    bool autoCheckUpdates = true;
     SleepTimerSettings sleepTimer;
 };
 

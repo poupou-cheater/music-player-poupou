@@ -1,5 +1,8 @@
 #include "library/LibraryManager.hpp"
+#include "library/LyricsManager.hpp"
+#include "library/PlatformSync.hpp"
 #include "media/MediaPlayer.hpp"
+#include "platform/AndroidBridge.hpp"
 #include "ui/AppLog.hpp"
 #include "ui/AppUI.hpp"
 #include "ui/IconStore.hpp"
@@ -21,7 +24,9 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -38,7 +43,13 @@ struct EngineState {
     std::atomic<int> insetTopPx{-1};
     std::atomic<int> insetBottomPx{-1};
 
+    std::mutex imeMutex;
+    std::vector<std::string> imePendingText;
+    std::vector<int> imePendingKeys;
+
     LibraryManager library;
+    std::unique_ptr<PlatformSync> sync;
+    LyricsManager lyrics;
     MediaPlayer player;
     IconStore icons;
     std::unique_ptr<AppUI> ui;
@@ -147,20 +158,29 @@ bool initDisplay(EngineState* st) {
         ImGui_ImplAndroid_Init(st->app->window);
         ImGui_ImplOpenGL3_Init("#version 300 es");
 
-        std::string dataPath = std::string(st->app->activity->internalDataPath ? st->app->activity->internalDataPath : "/data/local/tmp") + "/library.json";
+        std::string filesDir = st->app->activity->internalDataPath ? st->app->activity->internalDataPath : "/data/local/tmp";
+        std::string cacheDir = filesDir + "/cache";
+        AndroidBridge::init(st->app->activity->vm, st->app->activity->clazz, filesDir, cacheDir);
+
+        std::string dataPath = filesDir + "/library.json";
         st->library.load(dataPath);
+        st->sync = std::make_unique<PlatformSync>(st->library);
+        st->sync->start();
+        st->sync->refreshNetworkStatusAsync();
+        st->sync->syncAllAutoPlaylistsAsync();
+        st->sync->hydrateMissingThumbnailsAsync();
         st->player.init();
         st->icons.loadAll(128);
 
         PlatformBridge bridge;
-        bridge.requestPickAudioFile = [app = st->app]() {
-            callVoidActivityMethod(app, "pickAudioFile");
+        bridge.requestPickAudioFile = []() {
+            AndroidBridge::pickAudioFile();
         };
-        bridge.setSoftKeyboardVisible = [app = st->app](bool vis) {
-            callBoolActivityMethod(app, "setSoftKeyboardVisible", vis);
+        bridge.setSoftKeyboardVisible = [](bool vis) {
+            AndroidBridge::setSoftKeyboardVisible(vis);
         };
 
-        st->ui = std::make_unique<AppUI>(st->icons, st->library, st->player, std::move(bridge));
+        st->ui = std::make_unique<AppUI>(st->icons, st->library, *st->sync, st->lyrics, st->player, std::move(bridge));
         st->ui->init(st->dp);
         rebuildFontForDp(st, st->dp);
         st->initialized = true;
@@ -240,6 +260,24 @@ Java_com_streampulse_app_MainActivity_nativeOnInsetsChanged(JNIEnv* /*env*/, job
     g_state->insetBottomPx.store(static_cast<int>(bottomPx));
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_streampulse_app_MainActivity_nativeOnTextInput(JNIEnv* env, jobject /*thiz*/, jstring jText) {
+    if (!g_state || !jText) return;
+    const char* cText = env->GetStringUTFChars(jText, nullptr);
+    if (cText) {
+        std::lock_guard<std::mutex> lock(g_state->imeMutex);
+        g_state->imePendingText.emplace_back(cText);
+        env->ReleaseStringUTFChars(jText, cText);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_streampulse_app_MainActivity_nativeOnSpecialKey(JNIEnv* /*env*/, jobject /*thiz*/, jint keyCode) {
+    if (!g_state) return;
+    std::lock_guard<std::mutex> lock(g_state->imeMutex);
+    g_state->imePendingKeys.push_back(static_cast<int>(keyCode));
+}
+
 void android_main(struct android_app* app) {
     EngineState state;
     state.app = app;
@@ -261,6 +299,7 @@ void android_main(struct android_app* app) {
             if (source) source->process(app, source);
             if (app->destroyRequested) {
                 if (state.ui) state.ui->shutdown();
+                if (state.sync) state.sync->stop();
                 state.player.shutdown();
                 state.icons.destroyAll();
                 if (state.initialized) {
@@ -295,6 +334,24 @@ void android_main(struct android_app* app) {
                     state.dp = newDp;
                     rebuildFontForDp(&state, state.dp);
                 }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(state.imeMutex);
+                for (const auto& txt : state.imePendingText) {
+                    io.AddInputCharactersUTF8(txt.c_str());
+                }
+                state.imePendingText.clear();
+                for (int kc : state.imePendingKeys) {
+                    if (kc == 67) { // KEYCODE_DEL
+                        io.AddKeyEvent(ImGuiKey_Backspace, true);
+                        io.AddKeyEvent(ImGuiKey_Backspace, false);
+                    } else if (kc == 66) { // KEYCODE_ENTER
+                        io.AddKeyEvent(ImGuiKey_Enter, true);
+                        io.AddKeyEvent(ImGuiKey_Enter, false);
+                    }
+                }
+                state.imePendingKeys.clear();
             }
 
             ImGui::NewFrame();

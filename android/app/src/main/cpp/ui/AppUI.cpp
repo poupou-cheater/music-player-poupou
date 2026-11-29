@@ -1,5 +1,6 @@
 #include "ui/AppUI.hpp"
 #include "ui/AppLog.hpp"
+#include "ui/ImageLoader.hpp"
 #include "stb_image.h"
 
 #include <algorithm>
@@ -32,8 +33,9 @@ float easeOutCubic(float t) {
 
 } // namespace
 
-AppUI::AppUI(IconStore& icons, LibraryManager& library, MediaPlayer& player, PlatformBridge bridge)
-    : m_icons(icons), m_library(library), m_player(player), m_bridge(std::move(bridge)) {}
+AppUI::AppUI(IconStore& icons, LibraryManager& library, PlatformSync& sync, LyricsManager& lyrics,
+             MediaPlayer& player, PlatformBridge bridge)
+    : m_icons(icons), m_library(library), m_sync(sync), m_lyrics(lyrics), m_player(player), m_bridge(std::move(bridge)) {}
 
 AppUI::~AppUI() {
     shutdown();
@@ -59,7 +61,25 @@ void AppUI::init(float dpVal) {
 void AppUI::shutdown() {
     m_coverTexture.destroy();
     m_defaultCoverTexture.destroy();
+    m_thumbCache.clear();
     m_library.save();
+}
+
+ImTextureID AppUI::getTrackThumb(const Track& t) {
+    if (t.localThumbnailPath.empty() || !fs::exists(t.localThumbnailPath)) return 0;
+    auto it = m_thumbCache.find(t.localThumbnailPath);
+    if (it != m_thumbCache.end()) return it->second.imguiId();
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    if (loadImageRGBA(t.localThumbnailPath, rgba, w, h, 256)) {
+        GLTexture tex;
+        if (tex.createFromRGBA(rgba.data(), w, h)) {
+            ImTextureID id = tex.imguiId();
+            m_thumbCache[t.localThumbnailPath] = std::move(tex);
+            return id;
+        }
+    }
+    return 0;
 }
 
 TemplatePalette AppUI::activePalette() const {
@@ -222,6 +242,37 @@ void AppUI::update(double dtSeconds) {
         }
     }
 
+    {
+        std::string pendingUri;
+        Track pendingTr;
+        std::string pendingPl;
+        bool hasPending = false;
+        {
+            std::lock_guard<std::mutex> lock(m_pendingMutex);
+            if (m_hasPendingOpen) {
+                hasPending = true;
+                pendingUri = std::move(m_pendingOpenUri);
+                pendingTr = std::move(m_pendingTrack);
+                pendingPl = std::move(m_pendingPlaylistId);
+                m_hasPendingOpen = false;
+            }
+        }
+        if (hasPending) {
+            applyAudioForTrack(pendingPl, pendingTr);
+            if (m_player.open(pendingUri, true)) {
+                m_currentPlaylistId = pendingPl;
+                m_currentTrack = pendingTr;
+                m_hasCurrentTrack = true;
+                m_playbackNotice.clear();
+                loadCoverImage(pendingTr.localThumbnailPath);
+                m_lyrics.fetchForTrackAsync(pendingTr.id, pendingTr.title, pendingTr.artist,
+                                            pendingTr.durationSec, m_library.offlineMode());
+            } else {
+                m_playbackNotice = m_player.lastError();
+            }
+        }
+    }
+
     if (m_player.consumeEnded()) {
         if (m_repeatMode == 1 && m_hasCurrentTrack) {
             playTrack(m_currentPlaylistId, m_currentTrack);
@@ -253,22 +304,44 @@ void AppUI::applyAudioForTrack(const std::string& playlistId, const Track& track
 }
 
 void AppUI::playTrack(const std::string& playlistId, const Track& track) {
-    std::string path = !track.localMediaPath.empty() ? track.localMediaPath : track.sourceUrl;
-    if (path.empty()) {
+    if (!track.localMediaPath.empty() && fs::exists(track.localMediaPath)) {
+        applyAudioForTrack(playlistId, track);
+        if (m_player.open(track.localMediaPath, true)) {
+            m_currentPlaylistId = playlistId;
+            m_currentTrack = track;
+            m_hasCurrentTrack = true;
+            m_playbackNotice.clear();
+            loadCoverImage(track.localThumbnailPath);
+            m_lyrics.fetchForTrackAsync(track.id, track.title, track.artist,
+                                        track.durationSec, m_library.offlineMode());
+        } else {
+            m_playbackNotice = m_player.lastError();
+        }
+        return;
+    }
+
+    if (track.sourceUrl.empty()) {
         m_playbackNotice = "Aucun fichier audio associé";
         return;
     }
 
-    applyAudioForTrack(playlistId, track);
-    if (m_player.open(path, true)) {
-        m_currentPlaylistId = playlistId;
-        m_currentTrack = track;
-        m_hasCurrentTrack = true;
-        m_playbackNotice.clear();
-        loadCoverImage(track.localThumbnailPath);
-    } else {
-        m_playbackNotice = m_player.lastError();
+    if (m_library.offlineMode()) {
+        m_playbackNotice = "Hors ligne : titre non téléchargé";
+        return;
     }
+
+    m_playbackNotice = "Chargement du flux...";
+    m_sync.resolveDirectStreamAsync(track, [this, playlistId, track](bool ok, const std::string& url, const std::string& err) {
+        std::lock_guard<std::mutex> lock(m_pendingMutex);
+        if (ok && !url.empty()) {
+            m_hasPendingOpen = true;
+            m_pendingOpenUri = url;
+            m_pendingTrack = track;
+            m_pendingPlaylistId = playlistId;
+        } else {
+            m_playbackNotice = err.empty() ? "Flux indisponible" : err;
+        }
+    });
 }
 
 void AppUI::enqueueTrack(const std::string& playlistId, const Track& track) {
@@ -621,20 +694,144 @@ void AppUI::renderPlaylistsTab() {
 void AppUI::renderImportTab() {
     TemplatePalette pal = activePalette();
     ImGui::SetWindowFontScale(1.1f);
-    ImGui::Text("Importer de la musique");
+    ImGui::Text("Recherche & Import");
     ImGui::SetWindowFontScale(1.0f);
+    if (!m_playbackNotice.empty()) {
+        ImGui::TextColored(pal.accentSecondary, "%s", m_playbackNotice.c_str());
+    }
     ImGui::Separator();
 
-    ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
-    if (ImGui::Button("Choisir un fichier audio (Téléphone)", ImVec2(-1.0f, dp(52.0f))) && !m_wasDragging) {
-        if (m_bridge.requestPickAudioFile) m_bridge.requestPickAudioFile();
+    // 1. Direct Search (YouTube Music / YouTube / TikTok)
+    ImGui::Text("Recherche directe");
+    const char* platLabels[] = { "YT Music", "YouTube", "TikTok" };
+    for (int i = 0; i < 3; ++i) {
+        if (i > 0) ImGui::SameLine();
+        bool active = (m_searchPlatformIdx == i);
+        ImGui::PushStyleColor(ImGuiCol_Button, active ? pal.accent : pal.bgCard);
+        if (ImGui::Button((std::string(platLabels[i]) + "##sp_" + std::to_string(i)).c_str(), ImVec2(dp(96.0f), dp(36.0f))) && !m_wasDragging) {
+            m_searchPlatformIdx = i;
+        }
+        ImGui::PopStyleColor();
     }
+
+    ImGui::SetNextItemWidth(-1.0f);
+    bool enterSearch = ImGui::InputTextWithHint("##DirectSearch", "Titre, artiste ou lien...",
+                                               m_directSearchBuf, sizeof(m_directSearchBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
+    bool clickSearch = ImGui::Button(m_searching ? "Recherche en cours..." : "Rechercher", ImVec2(-1.0f, dp(44.0f)));
     ImGui::PopStyleColor();
 
-    ImGui::TextDisabled("Formats supportés nativement : MP3, WAV, FLAC");
-    ImGui::Dummy(ImVec2(0.0f, dp(12.0f)));
+    if ((enterSearch || (clickSearch && !m_wasDragging)) && !m_searching && m_directSearchBuf[0] != '\0') {
+        Platform plat = (m_searchPlatformIdx == 0) ? Platform::YouTubeMusic
+                      : (m_searchPlatformIdx == 1 ? Platform::YouTube : Platform::TikTok);
+        m_searching = true;
+        {
+            std::lock_guard<std::mutex> lock(m_searchMutex);
+            m_searchError.clear();
+            m_searchResults.clear();
+        }
+        m_sync.searchPlatformAsync(plat, m_directSearchBuf, 15, [this](bool ok, const std::vector<Track>& res, const std::string& err) {
+            std::lock_guard<std::mutex> lock(m_searchMutex);
+            m_searchResults = res;
+            m_searchError = ok ? "" : err;
+            m_searching = false;
+        });
+    }
 
-    ImGui::Text("Ou ajouter par chemin local :");
+    {
+        std::lock_guard<std::mutex> lock(m_searchMutex);
+        if (!m_searchError.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", m_searchError.c_str());
+        }
+        for (size_t i = 0; i < m_searchResults.size(); ++i) {
+            const Track& r = m_searchResults[i];
+            ImGui::PushID(static_cast<int>(i) + 5000);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bgCard);
+            ImGui::BeginChild("##SearchResRow", ImVec2(0.0f, dp(64.0f)), true, ImGuiWindowFlags_NoScrollbar);
+            float rowW = ImGui::GetContentRegionAvail().x;
+            float rowH = ImGui::GetContentRegionAvail().y;
+
+            ImGui::BeginGroup();
+            ImGui::Text("%s", normalizeUtf8Display(r.title).c_str());
+            ImGui::TextDisabled("%s", normalizeUtf8Display(r.artist).c_str());
+            ImGui::EndGroup();
+
+            ImGui::SameLine(std::max(dp(150.0f), rowW - dp(112.0f)));
+            ImGui::SetCursorPosY((rowH - dp(34.0f)) * 0.5f);
+            if (m_icons.button("##sr_play", "play", dp(24.0f), pal.accent) && !m_wasDragging) {
+                playTrack(m_selectedPlaylistId, r);
+            }
+            ImGui::SameLine();
+            if (m_icons.button("##sr_add", "add", dp(24.0f), pal.textPrimary) && !m_wasDragging) {
+                std::string targetPl = m_selectedPlaylistId;
+                if (targetPl.empty()) {
+                    auto sums = m_library.playlistSummaries();
+                    if (!sums.empty()) targetPl = sums.front().id;
+                }
+                if (!targetPl.empty()) {
+                    m_library.addTrackToPlaylist(targetPl, r);
+                    m_library.save();
+                    m_playbackNotice = "Ajouté : " + r.title;
+                }
+            }
+            ImGui::SameLine();
+            if (m_icons.button("##sr_dl", "download", dp(24.0f), pal.accentSecondary) && !m_wasDragging) {
+                std::string targetPl = m_selectedPlaylistId;
+                if (targetPl.empty()) {
+                    auto sums = m_library.playlistSummaries();
+                    if (!sums.empty()) targetPl = sums.front().id;
+                }
+                if (!targetPl.empty()) {
+                    m_library.addTrackToPlaylist(targetPl, r);
+                    m_sync.queueDirectDownload(r, targetPl, false);
+                    m_library.save();
+                    m_playbackNotice = "Téléchargement lancé : " + r.title;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+        }
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, dp(10.0f)));
+    ImGui::Separator();
+
+    // 2. Import Playlist by URL
+    ImGui::Text("Importer une Playlist (URL)");
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##ImportPlUrl", "https://youtube.com/playlist?list=...", m_importPlUrlBuf, sizeof(m_importPlUrlBuf));
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##ImportPlName", "Nom (optionnel)", m_importPlNameBuf, sizeof(m_importPlNameBuf));
+    ImGui::Checkbox("Auto-Sync", &m_importAutoSync);
+    ImGui::SameLine();
+    ImGui::Checkbox("Auto-Download", &m_importAutoDownload);
+
+    if (ImGui::Button("Importer la playlist", ImVec2(-1.0f, dp(46.0f))) && !m_wasDragging) {
+        if (m_importPlUrlBuf[0] != '\0') {
+            std::string url(m_importPlUrlBuf);
+            Platform plat = LibraryManager::detectPlatform(url);
+            std::string name = (m_importPlNameBuf[0] != '\0') ? std::string(m_importPlNameBuf) : "Nouvelle Playlist";
+            std::string newId = m_library.createPlaylist(name, plat, url, m_importAutoSync, m_importAutoDownload, false);
+            m_selectedPlaylistId = newId;
+            m_library.save();
+            m_sync.syncPlaylistAsync(newId);
+            m_playbackNotice = "Synchronisation de la playlist lancée...";
+            m_importPlUrlBuf[0] = '\0';
+            m_importPlNameBuf[0] = '\0';
+        }
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, dp(10.0f)));
+    ImGui::Separator();
+
+    // 3. Local File Import
+    ImGui::Text("Fichiers locaux");
+    if (ImGui::Button("Choisir un fichier audio (Téléphone)", ImVec2(-1.0f, dp(48.0f))) && !m_wasDragging) {
+        if (m_bridge.requestPickAudioFile) m_bridge.requestPickAudioFile();
+    }
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##ManPath", "/sdcard/Music/song.mp3", m_manualPathBuf, sizeof(m_manualPathBuf));
     ImGui::SetNextItemWidth(-1.0f);
@@ -642,7 +839,7 @@ void AppUI::renderImportTab() {
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##ManArtist", "Artiste (optionnel)", m_manualArtistBuf, sizeof(m_manualArtistBuf));
 
-    if (ImGui::Button("Ajouter à la playlist sélectionnée", ImVec2(-1.0f, dp(48.0f))) && !m_wasDragging) {
+    if (ImGui::Button("Ajouter le fichier local", ImVec2(-1.0f, dp(44.0f))) && !m_wasDragging) {
         if (m_manualPathBuf[0] != '\0') {
             std::string targetPl = m_selectedPlaylistId;
             if (targetPl.empty()) {
@@ -660,8 +857,8 @@ void AppUI::renderImportTab() {
         }
     }
 
-    ImGui::Dummy(ImVec2(0.0f, dp(14.0f)));
-    if (ImGui::Button("+ Créer une nouvelle playlist", ImVec2(-1.0f, dp(48.0f))) && !m_wasDragging) {
+    ImGui::Dummy(ImVec2(0.0f, dp(10.0f)));
+    if (ImGui::Button("+ Créer une nouvelle playlist vide", ImVec2(-1.0f, dp(44.0f))) && !m_wasDragging) {
         m_newPlNameBuf[0] = '\0';
         m_openCreatePlModal = true;
     }

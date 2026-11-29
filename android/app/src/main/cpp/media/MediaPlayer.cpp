@@ -1,8 +1,10 @@
 #include "media/MediaPlayer.hpp"
+#include "platform/AndroidBridge.hpp"
 #include "ui/AppLog.hpp"
 #include "miniaudio.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -64,12 +66,9 @@ bool MediaPlayer::init() {
     m_sampleRate = dev->sampleRate > 0 ? dev->sampleRate : 48000;
     m_channels = dev->playback.channels > 0 ? dev->playback.channels : 2;
     m_audioDevice = dev;
+    m_audioRing.resize(static_cast<size_t>(m_sampleRate) * 2 * 2); // 2 seconds stereo ring buffer
 
     setEqGains({ 0.0f, 0.0f, 0.0f, 0.0f, 0.0f });
-
-    if (ma_device_start(dev) != MA_SUCCESS) {
-        AppLog::instance().add("[MediaPlayer] ma_device_start failed");
-    }
     return true;
 }
 
@@ -83,6 +82,48 @@ void MediaPlayer::shutdown() {
     }
 }
 
+void MediaPlayer::decoderLoop(std::string path) {
+    ma_decoder dec;
+    ma_decoder_config decCfg = ma_decoder_config_init(ma_format_f32, 2, m_sampleRate);
+    if (ma_decoder_init_file(path.c_str(), &decCfg, &dec) != MA_SUCCESS) {
+        m_eofReached.store(true);
+        return;
+    }
+
+    std::vector<float> chunk(2048 * 2);
+    while (!m_stopRequested.load()) {
+        double seekReq = m_seekTargetSec.exchange(-1.0);
+        if (seekReq >= 0.0) {
+            ma_uint64 targetFrame = static_cast<ma_uint64>(seekReq * static_cast<double>(m_sampleRate));
+            ma_decoder_seek_to_pcm_frame(&dec, targetFrame);
+            m_audioRing.clear();
+            m_playedFrames.store(targetFrame);
+            m_positionSec.store(seekReq);
+            m_eofReached.store(false);
+        }
+
+        if (m_eofReached.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            continue;
+        }
+
+        if (m_audioRing.availableWrite() < chunk.size()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+
+        ma_uint64 framesRead = 0;
+        ma_decoder_read_pcm_frames(&dec, chunk.data(), 2048, &framesRead);
+        if (framesRead > 0) {
+            m_audioRing.push(chunk.data(), static_cast<size_t>(framesRead) * 2);
+        } else {
+            m_eofReached.store(true);
+        }
+    }
+
+    ma_decoder_uninit(&dec);
+}
+
 bool MediaPlayer::open(const std::string& uriOrPath, bool /*preferAudioOnly*/) {
     stop();
 
@@ -92,56 +133,82 @@ bool MediaPlayer::open(const std::string& uriOrPath, bool /*preferAudioOnly*/) {
         return false;
     }
 
-    ma_decoder* dec = new ma_decoder();
-    ma_decoder_config decCfg = ma_decoder_config_init(ma_format_f32, 2, m_sampleRate);
-    ma_result res = ma_decoder_init_file(uriOrPath.c_str(), &decCfg, dec);
-    if (res != MA_SUCCESS) {
-        delete dec;
-        std::lock_guard<std::mutex> lock(m_errMutex);
-        m_lastError = "Cannot decode audio file (supports MP3, WAV, FLAC): " + uriOrPath;
-        AppLog::instance().add("[MediaPlayer] " + m_lastError);
-        return false;
+    bool isHttp = (uriOrPath.rfind("http://", 0) == 0 || uriOrPath.rfind("https://", 0) == 0);
+    if (!isHttp) {
+        // Probe with miniaudio first (MP3, WAV, FLAC)
+        ma_decoder probe;
+        ma_decoder_config decCfg = ma_decoder_config_init(ma_format_f32, 2, m_sampleRate);
+        if (ma_decoder_init_file(uriOrPath.c_str(), &decCfg, &probe) == MA_SUCCESS) {
+            ma_uint64 lengthFrames = 0;
+            double dur = 0.0;
+            if (ma_decoder_get_length_in_pcm_frames(&probe, &lengthFrames) == MA_SUCCESS && lengthFrames > 0) {
+                dur = static_cast<double>(lengthFrames) / static_cast<double>(m_sampleRate);
+            }
+            ma_decoder_uninit(&probe);
+
+            {
+                std::lock_guard<std::mutex> lock(m_eqMutex);
+                for (auto& b : m_eqBands) b.reset();
+            }
+
+            m_audioRing.clear();
+            m_useAndroidPlayer.store(false);
+            m_stopRequested.store(false);
+            m_eofReached.store(false);
+            m_seekTargetSec.store(-1.0);
+            m_playedFrames.store(0);
+            m_positionSec.store(0.0);
+            m_durationSec.store(dur);
+            m_fadeMult.store(1.0f);
+            m_ended.store(false);
+            m_open.store(true);
+            m_playing.store(true);
+            m_paused.store(false);
+
+            m_decoderThread = std::thread(&MediaPlayer::decoderLoop, this, uriOrPath);
+            if (m_audioDevice) {
+                ma_device_start(static_cast<ma_device*>(m_audioDevice));
+            }
+            return true;
+        }
     }
 
-    ma_uint64 lengthFrames = 0;
-    double dur = 0.0;
-    if (ma_decoder_get_length_in_pcm_frames(dec, &lengthFrames) == MA_SUCCESS && lengthFrames > 0) {
-        dur = static_cast<double>(lengthFrames) / static_cast<double>(m_sampleRate);
+    // Native Android MediaPlayer for HTTP streams & M4A/AAC/OGG/MP4/WebM
+    if (AndroidBridge::androidMediaOpen(uriOrPath)) {
+        m_useAndroidPlayer.store(true);
+        m_fadeMult.store(1.0f);
+        AndroidBridge::androidMediaSetVolume(m_muted.load() ? 0.0f : std::clamp(m_volume.load(), 0.0f, 1.0f));
+        m_ended.store(false);
+        m_open.store(true);
+        m_playing.store(true);
+        m_paused.store(false);
+        return true;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(m_decoderMutex);
-        m_decoder = dec;
-        m_decoderReady = true;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(m_eqMutex);
-        for (auto& b : m_eqBands) b.reset();
-    }
-
-    m_playedFrames.store(0);
-    m_positionSec.store(0.0);
-    m_durationSec.store(dur);
-    m_fadeMult.store(1.0f);
-    m_ended.store(false);
-    m_open.store(true);
-    m_playing.store(true);
-    m_paused.store(false);
-    return true;
+    std::lock_guard<std::mutex> lock(m_errMutex);
+    m_lastError = "Cannot open media: " + uriOrPath;
+    AppLog::instance().add("[MediaPlayer] " + m_lastError);
+    return false;
 }
 
 void MediaPlayer::play() {
-    if (m_open.load()) {
-        m_paused.store(false);
-        m_playing.store(true);
-        m_fadeMult.store(1.0f);
+    if (!m_open.load()) return;
+    m_paused.store(false);
+    m_playing.store(true);
+    m_fadeMult.store(1.0f);
+    if (m_useAndroidPlayer.load()) {
+        AndroidBridge::androidMediaPlay();
+        AndroidBridge::androidMediaSetVolume(m_muted.load() ? 0.0f : std::clamp(m_volume.load(), 0.0f, 1.0f));
+    } else if (m_audioDevice) {
+        ma_device_start(static_cast<ma_device*>(m_audioDevice));
     }
 }
 
 void MediaPlayer::pause() {
-    if (m_open.load()) {
-        m_paused.store(true);
+    if (!m_open.load()) return;
+    m_paused.store(true);
+    if (m_useAndroidPlayer.load()) {
+        AndroidBridge::androidMediaPause();
     }
 }
 
@@ -152,41 +219,44 @@ void MediaPlayer::togglePlayPause() {
 }
 
 void MediaPlayer::stop() {
+    m_stopRequested.store(true);
+    if (m_decoderThread.joinable()) {
+        m_decoderThread.join();
+    }
+    if (m_audioDevice) {
+        ma_device_stop(static_cast<ma_device*>(m_audioDevice));
+    }
+    if (m_useAndroidPlayer.exchange(false)) {
+        AndroidBridge::androidMediaStop();
+    }
+    m_audioRing.clear();
     m_playing.store(false);
     m_paused.store(false);
     m_open.store(false);
     m_positionSec.store(0.0);
     m_durationSec.store(0.0);
     m_playedFrames.store(0);
-
-    std::lock_guard<std::mutex> lock(m_decoderMutex);
-    if (m_decoder) {
-        ma_decoder* dec = static_cast<ma_decoder*>(m_decoder);
-        ma_decoder_uninit(dec);
-        delete dec;
-        m_decoder = nullptr;
-        m_decoderReady = false;
-    }
 }
 
 void MediaPlayer::seek(double seconds) {
     if (!m_open.load()) return;
-    double dur = m_durationSec.load();
+    double dur = durationSeconds();
     if (dur > 0.0) seconds = std::clamp(seconds, 0.0, dur);
     else if (seconds < 0.0) seconds = 0.0;
 
-    ma_uint64 targetFrame = static_cast<ma_uint64>(seconds * static_cast<double>(m_sampleRate));
-    std::lock_guard<std::mutex> lock(m_decoderMutex);
-    if (m_decoder && m_decoderReady) {
-        if (ma_decoder_seek_to_pcm_frame(static_cast<ma_decoder*>(m_decoder), targetFrame) == MA_SUCCESS) {
-            m_playedFrames.store(targetFrame);
-            m_positionSec.store(seconds);
-        }
+    if (m_useAndroidPlayer.load()) {
+        AndroidBridge::androidMediaSeek(seconds);
+        return;
     }
+
+    m_seekTargetSec.store(seconds);
 }
 
 void MediaPlayer::setVolume(float volume) {
     m_volume.store(std::clamp(volume, 0.0f, 1.5f));
+    if (m_useAndroidPlayer.load()) {
+        AndroidBridge::androidMediaSetVolume(m_muted.load() ? 0.0f : std::clamp(volume * m_fadeMult.load(), 0.0f, 1.0f));
+    }
 }
 
 void MediaPlayer::setExtraGainDb(float db) {
@@ -195,10 +265,16 @@ void MediaPlayer::setExtraGainDb(float db) {
 
 void MediaPlayer::setMuted(bool muted) {
     m_muted.store(muted);
+    if (m_useAndroidPlayer.load()) {
+        AndroidBridge::androidMediaSetVolume(muted ? 0.0f : std::clamp(m_volume.load() * m_fadeMult.load(), 0.0f, 1.0f));
+    }
 }
 
 void MediaPlayer::setFadeMultiplier(float mult) {
     m_fadeMult.store(std::clamp(mult, 0.0f, 1.0f));
+    if (m_useAndroidPlayer.load()) {
+        AndroidBridge::androidMediaSetVolume(m_muted.load() ? 0.0f : std::clamp(m_volume.load() * m_fadeMult.load(), 0.0f, 1.0f));
+    }
 }
 
 void MediaPlayer::setEqGains(const std::array<float, 5>& gainsDb) {
@@ -217,12 +293,24 @@ void MediaPlayer::setAudioMixer(float preampDb, float balance, float stereoWidth
     m_softLimiter.store(softLimiter);
 }
 
+bool MediaPlayer::isPlaying() const {
+    if (m_useAndroidPlayer.load()) return AndroidBridge::androidMediaIsPlaying();
+    return m_playing.load() && !m_paused.load();
+}
+
 bool MediaPlayer::consumeEnded() {
+    if (m_useAndroidPlayer.load()) return AndroidBridge::androidMediaConsumeEnded();
     return m_ended.exchange(false);
 }
 
 double MediaPlayer::positionSeconds() const {
+    if (m_useAndroidPlayer.load()) return AndroidBridge::androidMediaPositionSeconds();
     return m_positionSec.load();
+}
+
+double MediaPlayer::durationSeconds() const {
+    if (m_useAndroidPlayer.load()) return AndroidBridge::androidMediaDurationSeconds();
+    return m_durationSec.load();
 }
 
 std::string MediaPlayer::lastError() const {
@@ -240,20 +328,18 @@ void MediaPlayer::fillAudioOutput(float* output, uint32_t frameCount) {
     const size_t totalSamples = static_cast<size_t>(frameCount) * 2;
     std::memset(output, 0, totalSamples * sizeof(float));
 
-    if (!m_playing.load() || m_paused.load() || !m_open.load()) {
+    if (m_useAndroidPlayer.load() || !m_playing.load() || m_paused.load() || !m_open.load()) {
         return;
     }
 
-    ma_uint64 framesRead = 0;
-    {
-        std::lock_guard<std::mutex> lock(m_decoderMutex);
-        if (!m_decoder || !m_decoderReady) return;
-        ma_decoder_read_pcm_frames(static_cast<ma_decoder*>(m_decoder), output, frameCount, &framesRead);
-    }
+    size_t poppedSamples = m_audioRing.pop(output, totalSamples);
+    ma_uint64 framesRead = poppedSamples / 2;
 
     if (framesRead == 0) {
-        m_playing.store(false);
-        m_ended.store(true);
+        if (m_eofReached.load()) {
+            m_playing.store(false);
+            m_ended.store(true);
+        }
         return;
     }
 
@@ -303,10 +389,5 @@ void MediaPlayer::fillAudioOutput(float* output, uint32_t frameCount) {
 
         output[f * 2 + 0] = l;
         output[f * 2 + 1] = r;
-    }
-
-    if (framesRead < frameCount) {
-        m_playing.store(false);
-        m_ended.store(true);
     }
 }

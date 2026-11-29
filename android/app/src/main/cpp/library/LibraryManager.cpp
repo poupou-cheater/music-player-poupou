@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -86,6 +87,141 @@ Track trackFromJson(const json& j) {
     return t;
 }
 
+json settingsToJson(const AppSettings& s) {
+    json customThemesJson = json::array();
+    for (const auto& ct : s.customThemes) {
+        customThemesJson.push_back(json{
+            {"name", ct.name},
+            {"bgMain", ct.bgMain},
+            {"bgSidebar", ct.bgSidebar},
+            {"bgCard", ct.bgCard},
+            {"accent", ct.accent},
+            {"accentSecondary", ct.accentSecondary},
+            {"textPrimary", ct.textPrimary},
+            {"rounding", ct.rounding}
+        });
+    }
+    json customAudioJson = json::array();
+    for (const auto& ca : s.customAudioProfiles) {
+        customAudioJson.push_back(json{
+            {"name", ca.name},
+            {"eqGainsDb", ca.eqGainsDb},
+            {"preampDb", ca.preampDb},
+            {"balance", ca.balance},
+            {"stereoWidth", ca.stereoWidth},
+            {"monoMix", ca.monoMix},
+            {"softLimiter", ca.softLimiter}
+        });
+    }
+    return json{
+        {"offlineMode", s.offlineMode},
+        {"activeTemplate", static_cast<int>(s.activeTemplate)},
+        {"activeCustomThemeIndex", s.activeCustomThemeIndex},
+        {"customThemes", customThemesJson},
+        {"volume", s.volume},
+        {"muted", s.muted},
+        {"shuffle", s.shuffle},
+        {"repeatMode", s.repeatMode},
+        {"viewMode", s.viewMode},
+        {"uiScale", s.uiScale},
+        {"selectedPlaylistId", s.selectedPlaylistId},
+        {"lastCacheCleanupEpoch", s.lastCacheCleanupEpoch},
+        {"audioPreset", static_cast<int>(s.audioPreset)},
+        {"eqGainsDb", s.eqGainsDb},
+        {"activeCustomAudioIndex", s.activeCustomAudioIndex},
+        {"customAudioProfiles", customAudioJson},
+        {"preampDb", s.preampDb},
+        {"balance", s.balance},
+        {"stereoWidth", s.stereoWidth},
+        {"monoMix", s.monoMix},
+        {"softLimiter", s.softLimiter},
+        {"autoCheckUpdates", s.autoCheckUpdates},
+        {"sleepTimer", {
+            {"enabled", s.sleepTimer.enabled},
+            {"durationEnabled", s.sleepTimer.durationEnabled},
+            {"durationMinutes", s.sleepTimer.durationMinutes},
+            {"clockEnabled", s.sleepTimer.clockEnabled},
+            {"clockHour", s.sleepTimer.clockHour},
+            {"clockMinute", s.sleepTimer.clockMinute},
+            {"fadeOutOnStop", s.sleepTimer.fadeOutOnStop}
+        }}
+    };
+}
+
+void settingsFromJson(const json& sj, AppSettings& s) {
+    if (!sj.is_object()) return;
+    s.offlineMode = sj.value("offlineMode", false);
+    s.activeTemplate = static_cast<GuiTemplate>(std::clamp(sj.value("activeTemplate", 0), 0, 7));
+    s.activeCustomThemeIndex = sj.value("activeCustomThemeIndex", -1);
+    s.volume = std::clamp(sj.value("volume", 0.85f), 0.0f, 1.5f);
+    s.muted = sj.value("muted", false);
+    s.shuffle = sj.value("shuffle", false);
+    s.repeatMode = std::clamp(sj.value("repeatMode", 0), 0, 2);
+    s.viewMode = std::clamp(sj.value("viewMode", 0), 0, 2);
+    s.uiScale = std::clamp(sj.value("uiScale", 1.0f), 0.75f, 1.6f);
+    s.selectedPlaylistId = sj.value("selectedPlaylistId", "");
+    s.lastCacheCleanupEpoch = sj.value("lastCacheCleanupEpoch", 0LL);
+    s.audioPreset = static_cast<AudioPreset>(std::clamp(sj.value("audioPreset", 1), 0, 4));
+    if (sj.contains("eqGainsDb") && sj["eqGainsDb"].is_array() && sj["eqGainsDb"].size() == 5) {
+        for (size_t i = 0; i < 5; ++i) s.eqGainsDb[i] = sj["eqGainsDb"][i].get<float>();
+    }
+    s.activeCustomAudioIndex = sj.value("activeCustomAudioIndex", -1);
+    s.customAudioProfiles.clear();
+    if (sj.contains("customAudioProfiles") && sj["customAudioProfiles"].is_array()) {
+        for (const auto& ca : sj["customAudioProfiles"]) {
+            CustomAudioProfile prof;
+            prof.name = ca.value("name", "Profil Audio");
+            if (ca.contains("eqGainsDb") && ca["eqGainsDb"].is_array() && ca["eqGainsDb"].size() == 5) {
+                for (size_t i = 0; i < 5; ++i) prof.eqGainsDb[i] = ca["eqGainsDb"][i].get<float>();
+            }
+            prof.preampDb = ca.value("preampDb", 0.0f);
+            prof.balance = ca.value("balance", 0.0f);
+            prof.stereoWidth = ca.value("stereoWidth", 1.0f);
+            prof.monoMix = ca.value("monoMix", false);
+            prof.softLimiter = ca.value("softLimiter", true);
+            s.customAudioProfiles.push_back(std::move(prof));
+        }
+    }
+    s.preampDb = sj.value("preampDb", 0.0f);
+    s.balance = sj.value("balance", 0.0f);
+    s.stereoWidth = sj.value("stereoWidth", 1.0f);
+    s.monoMix = sj.value("monoMix", false);
+    s.softLimiter = sj.value("softLimiter", true);
+    s.autoCheckUpdates = sj.value("autoCheckUpdates", true);
+
+    if (sj.contains("sleepTimer") && sj["sleepTimer"].is_object()) {
+        const auto& st = sj["sleepTimer"];
+        s.sleepTimer.enabled = st.value("enabled", false);
+        s.sleepTimer.durationEnabled = st.value("durationEnabled", true);
+        s.sleepTimer.durationMinutes = std::clamp(st.value("durationMinutes", 30), 1, 720);
+        s.sleepTimer.clockEnabled = st.value("clockEnabled", false);
+        s.sleepTimer.clockHour = std::clamp(st.value("clockHour", 23), 0, 23);
+        s.sleepTimer.clockMinute = std::clamp(st.value("clockMinute", 0), 0, 59);
+        s.sleepTimer.fadeOutOnStop = st.value("fadeOutOnStop", true);
+    }
+
+    s.customThemes.clear();
+    if (sj.contains("customThemes") && sj["customThemes"].is_array()) {
+        for (const auto& cth : sj["customThemes"]) {
+            CustomTheme ct;
+            ct.name = cth.value("name", "Custom");
+            auto readCol = [&](const char* k, std::array<float, 4>& dst) {
+                if (cth.contains(k) && cth[k].is_array() && cth[k].size() == 4) {
+                    for (size_t i = 0; i < 4; ++i) dst[i] = cth[k][i].get<float>();
+                }
+            };
+            readCol("bgMain", ct.bgMain);
+            readCol("bgSidebar", ct.bgSidebar);
+            readCol("bgCard", ct.bgCard);
+            readCol("accent", ct.accent);
+            readCol("accentSecondary", ct.accentSecondary);
+            readCol("textPrimary", ct.textPrimary);
+            ct.rounding = cth.value("rounding", 10.0f);
+            s.customThemes.push_back(std::move(ct));
+        }
+    }
+}
+
 } // namespace
 
 Platform LibraryManager::detectPlatform(const std::string& url) {
@@ -138,59 +274,8 @@ void LibraryManager::load(const std::string& jsonPath) {
                     m_playlists.push_back(std::move(p));
                 }
             }
-
-            if (root.contains("settings") && root["settings"].is_object()) {
-                const auto& sj = root["settings"];
-                m_settings.offlineMode = sj.value("offlineMode", false);
-                m_settings.activeTemplate = static_cast<GuiTemplate>(std::clamp(sj.value("activeTemplate", 0), 0, 7));
-                m_settings.activeCustomThemeIndex = sj.value("activeCustomThemeIndex", -1);
-                m_settings.volume = std::clamp(sj.value("volume", 0.85f), 0.0f, 1.5f);
-                m_settings.muted = sj.value("muted", false);
-                m_settings.shuffle = sj.value("shuffle", false);
-                m_settings.repeatMode = std::clamp(sj.value("repeatMode", 0), 0, 2);
-                m_settings.viewMode = std::clamp(sj.value("viewMode", 0), 0, 1);
-                m_settings.uiScale = std::clamp(sj.value("uiScale", 1.0f), 0.8f, 1.6f);
-                m_settings.selectedPlaylistId = sj.value("selectedPlaylistId", "");
-                m_settings.audioPreset = static_cast<AudioPreset>(std::clamp(sj.value("audioPreset", 1), 0, 4));
-                if (sj.contains("eqGainsDb") && sj["eqGainsDb"].is_array() && sj["eqGainsDb"].size() == 5) {
-                    for (size_t i = 0; i < 5; ++i) m_settings.eqGainsDb[i] = sj["eqGainsDb"][i].get<float>();
-                }
-                m_settings.preampDb = sj.value("preampDb", 0.0f);
-                m_settings.balance = sj.value("balance", 0.0f);
-                m_settings.stereoWidth = sj.value("stereoWidth", 1.0f);
-                m_settings.monoMix = sj.value("monoMix", false);
-                m_settings.softLimiter = sj.value("softLimiter", true);
-
-                if (sj.contains("sleepTimer") && sj["sleepTimer"].is_object()) {
-                    const auto& st = sj["sleepTimer"];
-                    m_settings.sleepTimer.enabled = st.value("enabled", false);
-                    m_settings.sleepTimer.durationEnabled = st.value("durationEnabled", true);
-                    m_settings.sleepTimer.durationMinutes = std::clamp(st.value("durationMinutes", 30), 1, 720);
-                    m_settings.sleepTimer.clockEnabled = st.value("clockEnabled", false);
-                    m_settings.sleepTimer.clockHour = std::clamp(st.value("clockHour", 23), 0, 23);
-                    m_settings.sleepTimer.clockMinute = std::clamp(st.value("clockMinute", 0), 0, 59);
-                    m_settings.sleepTimer.fadeOutOnStop = st.value("fadeOutOnStop", true);
-                }
-
-                if (sj.contains("customThemes") && sj["customThemes"].is_array()) {
-                    for (const auto& cth : sj["customThemes"]) {
-                        CustomTheme ct;
-                        ct.name = cth.value("name", "Custom");
-                        auto readCol = [&](const char* k, std::array<float, 4>& dst) {
-                            if (cth.contains(k) && cth[k].is_array() && cth[k].size() == 4) {
-                                for (size_t i = 0; i < 4; ++i) dst[i] = cth[k][i].get<float>();
-                            }
-                        };
-                        readCol("bgMain", ct.bgMain);
-                        readCol("bgSidebar", ct.bgSidebar);
-                        readCol("bgCard", ct.bgCard);
-                        readCol("accent", ct.accent);
-                        readCol("accentSecondary", ct.accentSecondary);
-                        readCol("textPrimary", ct.textPrimary);
-                        ct.rounding = cth.value("rounding", 10.0f);
-                        m_settings.customThemes.push_back(std::move(ct));
-                    }
-                }
+            if (root.contains("settings")) {
+                settingsFromJson(root["settings"], m_settings);
             }
         } catch (const std::exception& e) {
             AppLog::instance().add(std::string("[Library] Parse error: ") + e.what());
@@ -243,50 +328,7 @@ void LibraryManager::save() const {
             });
         }
         root["playlists"] = playlistsJson;
-
-        json customThemesJson = json::array();
-        for (const auto& ct : m_settings.customThemes) {
-            customThemesJson.push_back(json{
-                {"name", ct.name},
-                {"bgMain", ct.bgMain},
-                {"bgSidebar", ct.bgSidebar},
-                {"bgCard", ct.bgCard},
-                {"accent", ct.accent},
-                {"accentSecondary", ct.accentSecondary},
-                {"textPrimary", ct.textPrimary},
-                {"rounding", ct.rounding}
-            });
-        }
-
-        root["settings"] = json{
-            {"offlineMode", m_settings.offlineMode},
-            {"activeTemplate", static_cast<int>(m_settings.activeTemplate)},
-            {"activeCustomThemeIndex", m_settings.activeCustomThemeIndex},
-            {"customThemes", customThemesJson},
-            {"volume", m_settings.volume},
-            {"muted", m_settings.muted},
-            {"shuffle", m_settings.shuffle},
-            {"repeatMode", m_settings.repeatMode},
-            {"viewMode", m_settings.viewMode},
-            {"uiScale", m_settings.uiScale},
-            {"selectedPlaylistId", m_settings.selectedPlaylistId},
-            {"audioPreset", static_cast<int>(m_settings.audioPreset)},
-            {"eqGainsDb", m_settings.eqGainsDb},
-            {"preampDb", m_settings.preampDb},
-            {"balance", m_settings.balance},
-            {"stereoWidth", m_settings.stereoWidth},
-            {"monoMix", m_settings.monoMix},
-            {"softLimiter", m_settings.softLimiter},
-            {"sleepTimer", {
-                {"enabled", m_settings.sleepTimer.enabled},
-                {"durationEnabled", m_settings.sleepTimer.durationEnabled},
-                {"durationMinutes", m_settings.sleepTimer.durationMinutes},
-                {"clockEnabled", m_settings.sleepTimer.clockEnabled},
-                {"clockHour", m_settings.sleepTimer.clockHour},
-                {"clockMinute", m_settings.sleepTimer.clockMinute},
-                {"fadeOutOnStop", m_settings.sleepTimer.fadeOutOnStop}
-            }}
-        };
+        root["settings"] = settingsToJson(m_settings);
 
         std::string dump = root.dump(2);
         if (dump == m_lastSavedDump) return;
@@ -353,11 +395,47 @@ std::string LibraryManager::createPlaylist(const std::string& name, Platform pla
 
 void LibraryManager::deletePlaylist(const std::string& playlistId) {
     std::lock_guard<std::mutex> lock(m_mtx);
-    m_playlists.erase(
-        std::remove_if(m_playlists.begin(), m_playlists.end(),
-                       [&](const Playlist& p) { return p.id == playlistId; }),
-        m_playlists.end());
+    for (auto it = m_playlists.begin(); it != m_playlists.end(); ++it) {
+        if (it->id == playlistId) {
+            m_deletedPlaylists.push_back(*it);
+            if (m_deletedPlaylists.size() > 10) m_deletedPlaylists.erase(m_deletedPlaylists.begin());
+            m_playlists.erase(it);
+            break;
+        }
+    }
     ensureDefaultPlaylists();
+}
+
+bool LibraryManager::canUndoDeletePlaylist() const {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    return !m_deletedPlaylists.empty();
+}
+
+std::string LibraryManager::undoDeletePlaylist() {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    if (m_deletedPlaylists.empty()) return {};
+    Playlist restored = std::move(m_deletedPlaylists.back());
+    m_deletedPlaylists.pop_back();
+    std::string id = restored.id;
+    m_playlists.push_back(std::move(restored));
+    return id;
+}
+
+void LibraryManager::clearPlaylistLocalFiles(const std::string& playlistId) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id == playlistId) {
+            for (auto& t : p.tracks) {
+                if (!t.localMediaPath.empty() && fs::exists(t.localMediaPath)) {
+                    std::error_code ec;
+                    fs::remove(t.localMediaPath, ec);
+                }
+                t.localMediaPath.clear();
+                t.downloadState = DownloadState::None;
+            }
+            return;
+        }
+    }
 }
 
 void LibraryManager::renamePlaylist(const std::string& playlistId, const std::string& newName) {
@@ -375,6 +453,79 @@ void LibraryManager::togglePlaylistFavorite(const std::string& playlistId) {
     }
 }
 
+void LibraryManager::reorderPlaylist(const std::string& draggedId, const std::string& targetId) {
+    if (draggedId == targetId) return;
+    std::lock_guard<std::mutex> lock(m_mtx);
+    size_t fromIdx = m_playlists.size(), toIdx = m_playlists.size();
+    for (size_t i = 0; i < m_playlists.size(); ++i) {
+        if (m_playlists[i].id == draggedId) fromIdx = i;
+        if (m_playlists[i].id == targetId) toIdx = i;
+    }
+    if (fromIdx < m_playlists.size() && toIdx < m_playlists.size()) {
+        Playlist item = std::move(m_playlists[fromIdx]);
+        m_playlists.erase(m_playlists.begin() + static_cast<ptrdiff_t>(fromIdx));
+        m_playlists.insert(m_playlists.begin() + static_cast<ptrdiff_t>(toIdx), std::move(item));
+    }
+}
+
+void LibraryManager::movePlaylistToPlatform(const std::string& playlistId, Platform plat) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id == playlistId) { p.platform = plat; return; }
+    }
+}
+
+void LibraryManager::setPlaylistOptions(const std::string& playlistId, bool autoSync, bool autoDownload, bool preferVideo) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id == playlistId) {
+            p.autoSync = autoSync;
+            p.autoDownload = autoDownload;
+            p.preferVideo = preferVideo;
+            return;
+        }
+    }
+}
+
+void LibraryManager::mergeSyncedPlaylist(const std::string& playlistId, const std::string& resolvedName,
+                                         const std::vector<Track>& fetchedTracks, const std::string& timestamp) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id != playlistId) continue;
+        if (!resolvedName.empty() && p.name == "Nouvelle Playlist") p.name = resolvedName;
+        p.lastSynced = timestamp;
+
+        std::unordered_map<std::string, Track> existingById;
+        for (const auto& t : p.tracks) existingById[t.id] = t;
+
+        std::vector<Track> merged;
+        merged.reserve(fetchedTracks.size() + 4);
+        for (const auto& ft : fetchedTracks) {
+            auto it = existingById.find(ft.id);
+            if (it != existingById.end()) {
+                Track kept = ft;
+                kept.liked = it->second.liked;
+                kept.localMediaPath = it->second.localMediaPath;
+                kept.localThumbnailPath = it->second.localThumbnailPath;
+                kept.downloadState = it->second.downloadState;
+                kept.audioOverride = it->second.audioOverride;
+                merged.push_back(std::move(kept));
+                existingById.erase(it);
+            } else {
+                merged.push_back(ft);
+            }
+        }
+        // Keep any locally added tracks
+        for (const auto& kv : existingById) {
+            if (kv.second.platform == Platform::Local || !kv.second.localMediaPath.empty()) {
+                merged.push_back(kv.second);
+            }
+        }
+        p.tracks = std::move(merged);
+        return;
+    }
+}
+
 void LibraryManager::addTrackToPlaylist(const std::string& playlistId, const Track& track) {
     std::lock_guard<std::mutex> lock(m_mtx);
     for (auto& p : m_playlists) {
@@ -382,6 +533,34 @@ void LibraryManager::addTrackToPlaylist(const std::string& playlistId, const Tra
             Track t = track;
             if (t.id.empty()) t.id = randomHexId();
             p.tracks.push_back(std::move(t));
+            return;
+        }
+    }
+}
+
+void LibraryManager::renameTrack(const std::string& playlistId, const std::string& trackId,
+                                 const std::string& newTitle, const std::string& newArtist) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id == playlistId) {
+            for (auto& t : p.tracks) {
+                if (t.id == trackId) {
+                    if (!newTitle.empty()) t.title = newTitle;
+                    if (!newArtist.empty()) t.artist = newArtist;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void LibraryManager::moveTrackInPlaylist(const std::string& playlistId, size_t fromIdx, size_t toIdx) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id == playlistId && fromIdx < p.tracks.size() && toIdx < p.tracks.size() && fromIdx != toIdx) {
+            Track item = std::move(p.tracks[fromIdx]);
+            p.tracks.erase(p.tracks.begin() + static_cast<ptrdiff_t>(fromIdx));
+            p.tracks.insert(p.tracks.begin() + static_cast<ptrdiff_t>(toIdx), std::move(item));
             return;
         }
     }
@@ -400,6 +579,21 @@ void LibraryManager::removeTrackFromPlaylist(const std::string& playlistId, cons
     }
 }
 
+void LibraryManager::clearTrackLocalMedia(const std::string& playlistId, const std::string& trackId) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id == playlistId) {
+            for (auto& t : p.tracks) {
+                if (t.id == trackId) {
+                    t.localMediaPath.clear();
+                    t.downloadState = DownloadState::None;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 void LibraryManager::addLocalTrack(const std::string& playlistId, const std::string& mediaPath,
                                    const std::string& coverImagePath, const std::string& title,
                                    const std::string& artist, bool isVideo) {
@@ -413,6 +607,37 @@ void LibraryManager::addLocalTrack(const std::string& playlistId, const std::str
     t.isVideo = isVideo;
     t.downloadState = DownloadState::Downloaded;
     addTrackToPlaylist(playlistId, t);
+}
+
+void LibraryManager::updateTrackDownload(const std::string& playlistId, const std::string& trackId,
+                                         DownloadState state, const std::string& localPath) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id == playlistId) {
+            for (auto& t : p.tracks) {
+                if (t.id == trackId) {
+                    t.downloadState = state;
+                    if (!localPath.empty()) t.localMediaPath = localPath;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void LibraryManager::updateTrackThumbnail(const std::string& playlistId, const std::string& trackId,
+                                          const std::string& localThumbPath) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (p.id == playlistId) {
+            for (auto& t : p.tracks) {
+                if (t.id == trackId) {
+                    t.localThumbnailPath = localThumbPath;
+                    return;
+                }
+            }
+        }
+    }
 }
 
 void LibraryManager::toggleTrackLike(const std::string& playlistId, const std::string& trackId) {
@@ -452,6 +677,78 @@ AppSettings LibraryManager::settings() const {
 void LibraryManager::updateSettings(const AppSettings& s) {
     std::lock_guard<std::mutex> lock(m_mtx);
     m_settings = s;
+}
+
+bool LibraryManager::exportSettingsToFile(const std::string& path) const {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    try {
+        std::ofstream ofs(path);
+        if (!ofs.is_open()) return false;
+        ofs << settingsToJson(m_settings).dump(2);
+        return true;
+    } catch (...) { return false; }
+}
+
+bool LibraryManager::importSettingsFromFile(const std::string& path) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    try {
+        std::ifstream ifs(path);
+        if (!ifs.is_open()) return false;
+        json j;
+        ifs >> j;
+        settingsFromJson(j, m_settings);
+        return true;
+    } catch (...) { return false; }
+}
+
+std::string LibraryManager::exportThemeText(const CustomTheme& t) {
+    return json{
+        {"name", t.name}, {"bgMain", t.bgMain}, {"bgSidebar", t.bgSidebar},
+        {"bgCard", t.bgCard}, {"accent", t.accent}, {"accentSecondary", t.accentSecondary},
+        {"textPrimary", t.textPrimary}, {"rounding", t.rounding}
+    }.dump();
+}
+
+std::optional<CustomTheme> LibraryManager::importThemeText(const std::string& txt) {
+    try {
+        json j = json::parse(txt);
+        CustomTheme ct;
+        ct.name = j.value("name", "Imported Theme");
+        auto rd = [&](const char* k, std::array<float, 4>& dst) {
+            if (j.contains(k) && j[k].is_array() && j[k].size() == 4) {
+                for (size_t i = 0; i < 4; ++i) dst[i] = j[k][i].get<float>();
+            }
+        };
+        rd("bgMain", ct.bgMain); rd("bgSidebar", ct.bgSidebar); rd("bgCard", ct.bgCard);
+        rd("accent", ct.accent); rd("accentSecondary", ct.accentSecondary); rd("textPrimary", ct.textPrimary);
+        ct.rounding = j.value("rounding", 10.0f);
+        return ct;
+    } catch (...) { return std::nullopt; }
+}
+
+std::string LibraryManager::exportAudioProfileText(const CustomAudioProfile& a) {
+    return json{
+        {"name", a.name}, {"eqGainsDb", a.eqGainsDb}, {"preampDb", a.preampDb},
+        {"balance", a.balance}, {"stereoWidth", a.stereoWidth},
+        {"monoMix", a.monoMix}, {"softLimiter", a.softLimiter}
+    }.dump();
+}
+
+std::optional<CustomAudioProfile> LibraryManager::importAudioProfileText(const std::string& txt) {
+    try {
+        json j = json::parse(txt);
+        CustomAudioProfile a;
+        a.name = j.value("name", "Imported Audio");
+        if (j.contains("eqGainsDb") && j["eqGainsDb"].is_array() && j["eqGainsDb"].size() == 5) {
+            for (size_t i = 0; i < 5; ++i) a.eqGainsDb[i] = j["eqGainsDb"][i].get<float>();
+        }
+        a.preampDb = j.value("preampDb", 0.0f);
+        a.balance = j.value("balance", 0.0f);
+        a.stereoWidth = j.value("stereoWidth", 1.0f);
+        a.monoMix = j.value("monoMix", false);
+        a.softLimiter = j.value("softLimiter", true);
+        return a;
+    } catch (...) { return std::nullopt; }
 }
 
 bool LibraryManager::offlineMode() const {

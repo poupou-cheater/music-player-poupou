@@ -1,6 +1,8 @@
 #pragma once
 
 #include "library/LibraryManager.hpp"
+#include "library/LyricsManager.hpp"
+#include "library/PlatformSync.hpp"
 #include "media/MediaPlayer.hpp"
 #include "render/GLTexture.hpp"
 #include "ui/IconStore.hpp"
@@ -9,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 enum class MainTab {
@@ -31,7 +34,8 @@ struct PlatformBridge {
 
 class AppUI {
 public:
-    AppUI(IconStore& icons, LibraryManager& library, MediaPlayer& player, PlatformBridge bridge);
+    AppUI(IconStore& icons, LibraryManager& library, PlatformSync& sync, LyricsManager& lyrics,
+          MediaPlayer& player, PlatformBridge bridge);
     ~AppUI();
 
     void init(float dp = 2.5f);
@@ -68,11 +72,14 @@ private:
     void applyAudioForTrack(const std::string& playlistId, const Track& track);
     void loadCoverImage(const std::string& path);
     void createDefaultCover();
+    ImTextureID getTrackThumb(const Track& t);
     void updateSleepTimer(double dtSeconds);
     std::string sleepTimerStatusText() const;
 
     IconStore& m_icons;
     LibraryManager& m_library;
+    PlatformSync& m_sync;
+    LyricsManager& m_lyrics;
     MediaPlayer& m_player;
     PlatformBridge m_bridge;
 
@@ -116,6 +123,14 @@ private:
     GLTexture m_coverTexture;
     GLTexture m_defaultCoverTexture;
     std::string m_loadedCoverPath;
+    std::unordered_map<std::string, GLTexture> m_thumbCache;
+
+    // Pending async stream open
+    std::mutex m_pendingMutex;
+    bool m_hasPendingOpen = false;
+    std::string m_pendingOpenUri;
+    Track m_pendingTrack;
+    std::string m_pendingPlaylistId;
 
     // Modals (Mobile-friendly popups instead of right-click)
     bool m_openCreatePlModal = false;
@@ -136,6 +151,19 @@ private:
     char m_manualTitleBuf[128]{};
     char m_manualArtistBuf[128]{};
     char m_searchFilterBuf[128]{};
+
+    // Playlist Import & Direct Search
+    char m_importPlUrlBuf[512]{};
+    char m_importPlNameBuf[128]{};
+    bool m_importAutoSync = true;
+    bool m_importAutoDownload = false;
+
+    int m_searchPlatformIdx = 0; // 0=YTMusic, 1=YouTube, 2=TikTok
+    char m_directSearchBuf[256]{};
+    std::mutex m_searchMutex;
+    bool m_searching = false;
+    std::string m_searchError;
+    std::vector<Track> m_searchResults;
 
     // Incoming picked files from JNI thread
     std::mutex m_pickMutex;

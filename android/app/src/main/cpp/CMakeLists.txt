@@ -70,9 +70,12 @@ add_library(streampulse SHARED
     "${EMBEDDED_ICONS_HPP}"
     main.cpp
     third_party_impl.cpp
+    platform/AndroidBridge.cpp
     render/GLTexture.cpp
     media/MediaPlayer.cpp
     library/LibraryManager.cpp
+    library/LyricsManager.cpp
+    library/PlatformSync.cpp
     ui/IconStore.cpp
     ui/Templates.cpp
     ui/AppUI.cpp
