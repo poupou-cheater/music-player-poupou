@@ -2383,6 +2383,11 @@ void AppUI::renderSettingsTab() {
             bool busy = m_accounts.isBusy();
 
             ImGui::Spacing();
+            ImGui::SetNextItemWidth(160.0f);
+            ImGui::InputInt("Derniers titres à charger##acc_limit", &m_accountFetchLimit, 5, 25);
+            m_accountFetchLimit = std::clamp(m_accountFetchLimit, 5, 200);
+
+            ImGui::Spacing();
             ImGui::TextColored(pal.accent, "YouTube (Likes & Playlists privées)");
             ImGui::Separator();
             if (busy) ImGui::BeginDisabled();
@@ -2400,13 +2405,15 @@ void AppUI::renderSettingsTab() {
             }
             ImGui::SameLine();
             if (ImGui::Button("Charger mes Vidéos Likées (YouTube)")) {
-                m_accounts.fetchYouTubeCookieTracksAsync("LL", activeBr, activeCf, 35,
+                m_accounts.fetchYouTubeCookieTracksAsync("LL", activeBr, activeCf, m_accountFetchLimit,
                     [this](bool ok, const std::vector<Track>& trs, const std::string& err) {
                         std::lock_guard<std::mutex> lk(m_accountMutex);
                         if (ok) {
                             m_accountTracks = trs;
-                            m_accountTrackSelected.assign(trs.size(), false);
-                            m_accountNotice = std::to_string(trs.size()) + " likes YouTube chargés — coche ceux que tu veux ajouter.";
+                            m_accountTrackSelected.assign(trs.size(), true);
+                            m_accountFetchedPlatform = Platform::YouTube;
+                            std::snprintf(m_accountNewPlNameBuf, sizeof(m_accountNewPlNameBuf), "YouTube Likes");
+                            m_accountNotice = std::to_string(trs.size()) + " likes YouTube chargés — tu peux créer une playlist ou ajouter à une existante.";
                         } else {
                             m_accountNotice = err;
                         }
@@ -2416,13 +2423,15 @@ void AppUI::renderSettingsTab() {
             ImGui::InputTextWithHint("##YtPrivUrl", "Ou colle URL / ID d'une playlist privée YouTube...", m_ytPrivateUrlBuf, sizeof(m_ytPrivateUrlBuf));
             ImGui::SameLine();
             if (ImGui::Button("Charger Playlist YouTube")) {
-                m_accounts.fetchYouTubeCookieTracksAsync(m_ytPrivateUrlBuf, activeBr, activeCf, 35,
+                m_accounts.fetchYouTubeCookieTracksAsync(m_ytPrivateUrlBuf, activeBr, activeCf, m_accountFetchLimit,
                     [this](bool ok, const std::vector<Track>& trs, const std::string& err) {
                         std::lock_guard<std::mutex> lk(m_accountMutex);
                         if (ok) {
                             m_accountTracks = trs;
-                            m_accountTrackSelected.assign(trs.size(), false);
-                            m_accountNotice = std::to_string(trs.size()) + " titres chargés — coche ceux que tu veux ajouter.";
+                            m_accountTrackSelected.assign(trs.size(), true);
+                            m_accountFetchedPlatform = Platform::YouTube;
+                            std::snprintf(m_accountNewPlNameBuf, sizeof(m_accountNewPlNameBuf), "YouTube Import");
+                            m_accountNotice = std::to_string(trs.size()) + " titres chargés — tu peux créer une playlist ou ajouter à une existante.";
                         } else {
                             m_accountNotice = err;
                         }
@@ -2438,13 +2447,16 @@ void AppUI::renderSettingsTab() {
                         std::string label = rp.title + " [" + rp.privacyStatus + "]";
                         if (ImGui::Selectable((label + "##dpl_" + rp.id).c_str(), false) && !busy) {
                             std::string plId = rp.id;
-                            m_accounts.fetchYouTubeCookieTracksAsync(plId, activeBr, activeCf, 35,
-                                [this](bool ok, const std::vector<Track>& trs, const std::string& err) {
+                            std::string plTitle = rp.title;
+                            m_accounts.fetchYouTubeCookieTracksAsync(plId, activeBr, activeCf, m_accountFetchLimit,
+                                [this, plTitle](bool ok, const std::vector<Track>& trs, const std::string& err) {
                                     std::lock_guard<std::mutex> lk2(m_accountMutex);
                                     if (ok) {
                                         m_accountTracks = trs;
-                                        m_accountTrackSelected.assign(trs.size(), false);
-                                        m_accountNotice = std::to_string(trs.size()) + " titres chargés — coche ceux que tu veux ajouter.";
+                                        m_accountTrackSelected.assign(trs.size(), true);
+                                        m_accountFetchedPlatform = Platform::YouTube;
+                                        std::snprintf(m_accountNewPlNameBuf, sizeof(m_accountNewPlNameBuf), "%s", plTitle.c_str());
+                                        m_accountNotice = std::to_string(trs.size()) + " titres chargés — tu peux créer une playlist ou ajouter à une existante.";
                                     } else {
                                         m_accountNotice = err;
                                     }
@@ -2456,47 +2468,32 @@ void AppUI::renderSettingsTab() {
             }
 
             ImGui::Spacing();
-            ImGui::TextColored(pal.accent, "TikTok (Profil, Likes, Favoris & Collections)");
+            ImGui::TextColored(pal.accent, "TikTok (Profil @username ou URL de Collection)");
             ImGui::Separator();
+            ImGui::TextDisabled("Note : Les Likes/Favoris TikTok n'ont pas d'URL publique ; utilise @username ou une URL de Collection.");
             ImGui::SetNextItemWidth(340.0f);
-            if (ImGui::InputTextWithHint("##TtUser", "@username ou URL TikTok (Profil/Likes/Collection)...", m_ttUserBuf, sizeof(m_ttUserBuf))) {
+            if (ImGui::InputTextWithHint("##TtUser", "@username ou URL de Collection TikTok...", m_ttUserBuf, sizeof(m_ttUserBuf))) {
                 s.ttUsername = m_ttUserBuf;
                 changed = true;
             }
             if (busy) ImGui::BeginDisabled();
-            auto runTikTokFetch = [&](const std::string& targetUrl, const char* label) {
-                m_accounts.fetchTikTokTracksAsync(targetUrl, activeBr, activeCf, 50,
-                    [this, label](bool ok, const std::vector<Track>& trs, const std::string& err) {
+            ImGui::SameLine();
+            if (ImGui::Button("Charger Profil / Collection##tt_main")) {
+                std::string targetUrl = m_ttUserBuf;
+                m_accounts.fetchTikTokTracksAsync(targetUrl, activeBr, activeCf, m_accountFetchLimit,
+                    [this, targetUrl](bool ok, const std::vector<Track>& trs, const std::string& err) {
                         std::lock_guard<std::mutex> lk(m_accountMutex);
                         if (ok) {
                             m_accountTracks = trs;
-                            m_accountTrackSelected.assign(trs.size(), false);
-                            m_accountNotice = std::to_string(trs.size()) + " titres TikTok (" + std::string(label) + ") chargés — coche ceux que tu veux ajouter.";
+                            m_accountTrackSelected.assign(trs.size(), true);
+                            m_accountFetchedPlatform = Platform::TikTok;
+                            std::string suggested = targetUrl.find("http") == 0 ? "TikTok Collection" : ("TikTok " + targetUrl);
+                            std::snprintf(m_accountNewPlNameBuf, sizeof(m_accountNewPlNameBuf), "%s", suggested.c_str());
+                            m_accountNotice = std::to_string(trs.size()) + " titres TikTok chargés — tu peux créer une playlist ou ajouter à une existante.";
                         } else {
                             m_accountNotice = err;
                         }
                     });
-            };
-            if (ImGui::Button("Charger Profil / URL##tt_main")) {
-                runTikTokFetch(m_ttUserBuf, "Profil/URL");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Mes Likes TikTok##tt_likes")) {
-                std::string u(m_ttUserBuf);
-                if (!u.empty() && u.find("http") != 0) {
-                    if (u[0] != '@') u = "@" + u;
-                    u = "https://www.tiktok.com/" + u + "/likes";
-                }
-                runTikTokFetch(u, "Likes");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Mes Favoris / Reposts##tt_fav")) {
-                std::string u(m_ttUserBuf);
-                if (!u.empty() && u.find("http") != 0) {
-                    if (u[0] != '@') u = "@" + u;
-                    u = "https://www.tiktok.com/" + u + "/favorites";
-                }
-                runTikTokFetch(u, "Favoris");
             }
             if (busy) ImGui::EndDisabled();
 
@@ -2591,11 +2588,35 @@ void AppUI::renderSettingsTab() {
                         std::fill(m_accountTrackSelected.begin(), m_accountTrackSelected.end(), false);
                     }
 
+                    ImGui::SetNextItemWidth(220.0f);
+                    ImGui::InputTextWithHint("##AccNewPlName", "Nom de la nouvelle playlist...", m_accountNewPlNameBuf, sizeof(m_accountNewPlNameBuf));
+                    ImGui::SameLine();
+                    if (ImGui::Button("Créer playlist avec la sélection##acc_create_pl")) {
+                        std::string plName = m_accountNewPlNameBuf;
+                        if (plName.empty()) {
+                            plName = (m_accountFetchedPlatform == Platform::TikTok) ? "Import TikTok" : "Import YouTube";
+                        }
+                        std::string newPlId = m_library.createPlaylist(
+                            plName, m_accountFetchedPlatform, "", false, false, m_accountFetchedPlatform == Platform::TikTok);
+                        int added = 0;
+                        for (size_t i = 0; i < m_accountTracks.size() && i < m_accountTrackSelected.size(); ++i) {
+                            if (m_accountTrackSelected[i]) {
+                                m_library.addTrackToPlaylist(newPlId, m_accountTracks[i]);
+                                m_accountTrackSelected[i] = false;
+                                ++added;
+                            }
+                        }
+                        m_library.save();
+                        m_selectedPlaylistId = newPlId;
+                        m_showLikedOnlyView = false;
+                        m_showOfflineOnlyView = false;
+                        m_accountNotice = "Playlist '" + plName + "' créée avec " + std::to_string(added) + " titre(s) !";
+                    }
+
                     auto pls = m_library.playlistsCopy();
                     if (!pls.empty()) {
                         if (m_accountDestPlIdx >= static_cast<int>(pls.size())) m_accountDestPlIdx = 0;
-                        ImGui::SameLine();
-                        ImGui::SetNextItemWidth(200.0f);
+                        ImGui::SetNextItemWidth(220.0f);
                         if (ImGui::BeginCombo("##AccDestPl", pls[m_accountDestPlIdx].name.c_str())) {
                             for (int i = 0; i < static_cast<int>(pls.size()); ++i) {
                                 if (ImGui::Selectable(pls[i].name.c_str(), i == m_accountDestPlIdx)) {

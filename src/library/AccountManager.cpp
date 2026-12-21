@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <sstream>
 
@@ -33,6 +34,107 @@ using json = nlohmann::json;
 
 static constexpr int kOAuthPort = 48921;
 static constexpr const char* kOAuthRedirectUri = "http://127.0.0.1:48921/callback";
+
+#ifdef _WIN32
+static bool runHiddenCommandLines(const std::string& cmdUtf8, const std::function<void(const std::string&)>& onLine) {
+    if (cmdUtf8.empty()) return false;
+    int len = MultiByteToWideChar(CP_UTF8, 0, cmdUtf8.c_str(), -1, nullptr, 0);
+    if (len <= 0) return false;
+    std::wstring wCmd(len - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, cmdUtf8.c_str(), -1, wCmd.data(), len);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE readPipe = nullptr, writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return false;
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(
+        nullptr, wCmd.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi
+    );
+    CloseHandle(writePipe);
+
+    if (!ok) {
+        CloseHandle(readPipe);
+        return false;
+    }
+
+    std::string lineBuf;
+    char buf[2048];
+    DWORD bytesRead = 0;
+    while (ReadFile(readPipe, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+        lineBuf.append(buf, bytesRead);
+        size_t nl = 0;
+        while ((nl = lineBuf.find('\n')) != std::string::npos) {
+            std::string line = lineBuf.substr(0, nl);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (onLine) onLine(line);
+            lineBuf.erase(0, nl + 1);
+        }
+    }
+    if (!lineBuf.empty()) {
+        if (lineBuf.back() == '\r') lineBuf.pop_back();
+        if (onLine) onLine(lineBuf);
+    }
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(readPipe);
+    return true;
+}
+#endif
+
+static std::string jsonStr(const json& j, const char* key, const std::string& def = "") {
+    if (j.contains(key) && j[key].is_string()) {
+        return j[key].get<std::string>();
+    }
+    return def;
+}
+
+static double jsonDouble(const json& j, const char* key, double def = 0.0) {
+    if (j.contains(key) && j[key].is_number()) {
+        return j[key].get<double>();
+    }
+    return def;
+}
+
+static std::string resolveYtDlpExe() {
+#ifdef _WIN32
+    std::error_code ec;
+    if (fs::exists("tools/yt-dlp.exe", ec)) {
+        return "\"tools/yt-dlp.exe\"";
+    }
+    wchar_t exePath[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        fs::path candidate = fs::path(exePath).parent_path() / "tools" / "yt-dlp.exe";
+        if (fs::exists(candidate, ec)) {
+            std::wstring w = candidate.wstring();
+            int utf8Len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (utf8Len > 1) {
+                std::string s(utf8Len - 1, '\0');
+                WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), utf8Len, nullptr, nullptr);
+                return "\"" + s + "\"";
+            }
+        }
+    }
+    return "yt-dlp";
+#else
+    return fs::exists("tools/yt-dlp") ? "\"tools/yt-dlp\"" : "yt-dlp";
+#endif
+}
 
 AccountManager::~AccountManager() {
     std::lock_guard<std::mutex> lock(m_workerMtx);
@@ -612,11 +714,7 @@ void AccountManager::fetchYouTubeCookiePlaylistsAsync(
         likes.platform = Platform::YouTube;
         out.push_back(likes);
 
-#ifdef _WIN32
-        std::string ytdlp = fs::exists("tools/yt-dlp.exe") ? "\"tools/yt-dlp.exe\"" : "yt-dlp";
-#else
-        std::string ytdlp = fs::exists("tools/yt-dlp") ? "\"tools/yt-dlp\"" : "yt-dlp";
-#endif
+        std::string ytdlp = resolveYtDlpExe();
         std::string cookieArg;
         if (!cookiesFile.empty() && fs::exists(cookiesFile)) {
             cookieArg = "--cookies \"" + cookiesFile + "\"";
@@ -626,38 +724,36 @@ void AccountManager::fetchYouTubeCookiePlaylistsAsync(
 
         // Gentle rate-limited query (--sleep-requests 1.5) to avoid flagging the account
         std::string cmd = ytdlp + " --flat-playlist --dump-json --sleep-requests 1.5 --retries 2 --no-warnings --playlist-end 30 " +
-                          cookieArg + " \"https://www.youtube.com/feed/playlists\" 2>&1";
+                          cookieArg + " \"https://www.youtube.com/feed/playlists\"";
+        auto parsePlaylistLine = [&](const std::string& line) {
+            if (line.empty() || line[0] != '{') return;
+            try {
+                auto j = json::parse(line);
+                std::string id = jsonStr(j, "id");
+                std::string title = jsonStr(j, "title");
+                if (id.empty() || title.empty()) return;
+                RemotePlaylist rp;
+                rp.id = id;
+                rp.title = normalizeUtf8Display(title);
+                rp.privacyStatus = "compte";
+                rp.platform = Platform::YouTube;
+                out.push_back(std::move(rp));
+            } catch (...) {}
+        };
 
 #ifdef _WIN32
-        std::string popenCmd = "\"" + cmd + "\"";
-        FILE* pipe = _popen(popenCmd.c_str(), "r");
+        runHiddenCommandLines(cmd, parsePlaylistLine);
 #else
+        cmd += " 2>&1";
         FILE* pipe = popen(cmd.c_str(), "r");
-#endif
         if (pipe) {
             char buf[8192];
             while (fgets(buf, sizeof(buf), pipe)) {
-                std::string line(buf);
-                if (line.empty() || line[0] != '{') continue;
-                try {
-                    auto j = json::parse(line);
-                    std::string id = j.value("id", "");
-                    std::string title = j.value("title", "");
-                    if (id.empty() || title.empty()) continue;
-                    RemotePlaylist rp;
-                    rp.id = id;
-                    rp.title = normalizeUtf8Display(title);
-                    rp.privacyStatus = "compte";
-                    rp.platform = Platform::YouTube;
-                    out.push_back(std::move(rp));
-                } catch (...) {}
+                parsePlaylistLine(std::string(buf));
             }
-#ifdef _WIN32
-            _pclose(pipe);
-#else
             pclose(pipe);
-#endif
         }
+#endif
 
         setStatus(std::to_string(out.size()) + " playlist(s) détectée(s) — clique sur une playlist pour choisir les titres");
         m_busy.store(false);
@@ -690,11 +786,7 @@ void AccountManager::fetchYouTubeCookieTracksAsync(
             target = "https://www.youtube.com/playlist?list=" + target;
         }
 
-#ifdef _WIN32
-        std::string ytdlp = fs::exists("tools/yt-dlp.exe") ? "\"tools/yt-dlp.exe\"" : "yt-dlp";
-#else
-        std::string ytdlp = fs::exists("tools/yt-dlp") ? "\"tools/yt-dlp\"" : "yt-dlp";
-#endif
+        std::string ytdlp = resolveYtDlpExe();
         std::string cookieArg;
         if (!cookiesFile.empty() && fs::exists(cookiesFile)) {
             cookieArg = "--cookies \"" + cookiesFile + "\"";
@@ -704,55 +796,60 @@ void AccountManager::fetchYouTubeCookieTracksAsync(
 
         // Polite throttling (--sleep-requests 1.5) to avoid account flags
         std::string cmd = ytdlp + " --flat-playlist --dump-json --sleep-requests 1.5 --retries 2 --no-warnings --playlist-end " +
-                          std::to_string(std::clamp(maxItems, 5, 60)) + " " +
-                          cookieArg + " \"" + target + "\" 2>&1";
+                          std::to_string(std::clamp(maxItems, 5, 200)) + " " +
+                          cookieArg + " \"" + target + "\"";
+        std::string lastErrLine;
+        std::string lastNonJsonLine;
+        auto parseYtLine = [&](std::string line) {
+            if (line.empty()) return;
+            if (line[0] != '{') {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (!line.empty()) lastNonJsonLine = line;
+                if (line.find("ERROR:") != std::string::npos) {
+                    lastErrLine = line;
+                }
+                return;
+            }
+            try {
+                auto j = json::parse(line);
+                std::string id = jsonStr(j, "id");
+                if (id.empty()) return;
+                Track t;
+                t.id = "yt_" + id;
+                t.title = normalizeUtf8Display(jsonStr(j, "title", "Untitled"));
+                std::string artist = jsonStr(j, "channel");
+                if (artist.empty()) artist = jsonStr(j, "uploader", "YouTube");
+                t.artist = normalizeUtf8Display(artist);
+                t.platform = Platform::YouTube;
+                t.sourceUrl = "https://www.youtube.com/watch?v=" + id;
+                t.durationSec = jsonDouble(j, "duration", 0.0);
+                t.thumbnailUrl = jsonStr(j, "thumbnail");
+                tracks.push_back(std::move(t));
+            } catch (...) {}
+        };
 
 #ifdef _WIN32
-        std::string popenCmd = "\"" + cmd + "\"";
-        FILE* pipe = _popen(popenCmd.c_str(), "r");
+        bool launched = runHiddenCommandLines(cmd, parseYtLine);
 #else
+        cmd += " 2>&1";
         FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-        if (!pipe) {
-            err = "Impossible de lancer yt-dlp.";
-        } else {
-            std::string lastErrLine;
+        bool launched = (pipe != nullptr);
+        if (pipe) {
             char buf[8192];
             while (fgets(buf, sizeof(buf), pipe)) {
-                std::string line(buf);
-                if (line.empty()) continue;
-                if (line[0] != '{') {
-                    if (line.find("ERROR:") != std::string::npos) {
-                        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                        lastErrLine = line;
-                    }
-                    continue;
-                }
-                try {
-                    auto j = json::parse(line);
-                    std::string id = j.value("id", "");
-                    if (id.empty()) continue;
-                    Track t;
-                    t.id = "yt_" + id;
-                    t.title = normalizeUtf8Display(j.value("title", "Untitled"));
-                    t.artist = normalizeUtf8Display(j.value("channel", j.value("uploader", "YouTube")));
-                    t.platform = Platform::YouTube;
-                    t.sourceUrl = "https://www.youtube.com/watch?v=" + id;
-                    t.durationSec = j.value("duration", 0.0);
-                    t.thumbnailUrl = j.value("thumbnail", "");
-                    tracks.push_back(std::move(t));
-                } catch (...) {}
+                parseYtLine(std::string(buf));
             }
-#ifdef _WIN32
-            _pclose(pipe);
-#else
             pclose(pipe);
+        }
 #endif
+        if (!launched) {
+            err = "Impossible de lancer yt-dlp.";
+        } else {
             ok = !tracks.empty();
             if (!ok) {
-                err = lastErrLine.empty()
-                    ? "Aucun titre YouTube trouvé. Vérifie ta session sur ce navigateur."
-                    : lastErrLine;
+                if (!lastErrLine.empty()) err = lastErrLine;
+                else if (!lastNonJsonLine.empty()) err = lastNonJsonLine;
+                else err = "Aucun titre YouTube trouvé. Vérifie ta session sur ce navigateur.";
             } else {
                 setStatus(std::to_string(tracks.size()) + " titres YouTube prêts à sélectionner");
             }
@@ -791,11 +888,7 @@ void AccountManager::fetchTikTokTracksAsync(
         if (target.empty()) {
             err = "Entre ton @username TikTok ou l'URL d'une collection/likes.";
         } else {
-#ifdef _WIN32
-            std::string ytdlp = fs::exists("tools/yt-dlp.exe") ? "\"tools/yt-dlp.exe\"" : "yt-dlp";
-#else
-            std::string ytdlp = fs::exists("tools/yt-dlp") ? "\"tools/yt-dlp\"" : "yt-dlp";
-#endif
+            std::string ytdlp = resolveYtDlpExe();
             std::string cookieArg;
             if (!cookiesFile.empty() && fs::exists(cookiesFile)) {
                 cookieArg = "--cookies \"" + cookiesFile + "\"";
@@ -805,57 +898,68 @@ void AccountManager::fetchTikTokTracksAsync(
 
             // Polite throttling (--sleep-requests 2.0) so TikTok does not flag the account
             std::string cmd = ytdlp + " --flat-playlist --dump-json --sleep-requests 2.0 --retries 2 --no-warnings --playlist-end " +
-                              std::to_string(std::clamp(maxItems, 5, 50)) + " " +
-                              cookieArg + " \"" + target + "\" 2>&1";
+                              std::to_string(std::clamp(maxItems, 5, 200)) + " " +
+                              cookieArg + " \"" + target + "\"";
+            std::string lastErrLine;
+            std::string lastNonJsonLine;
+            auto parseTtLine = [&](std::string line) {
+                if (line.empty()) return;
+                if (line[0] != '{') {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                    if (!line.empty()) lastNonJsonLine = line;
+                    if (line.find("ERROR:") != std::string::npos) {
+                        lastErrLine = line;
+                    }
+                    return;
+                }
+                try {
+                    auto j = json::parse(line);
+                    Track t;
+                    std::string id = jsonStr(j, "id");
+                    t.id = "tt_" + (id.empty() ? std::to_string(tracks.size()) : id);
+                    std::string rawTitle = jsonStr(j, "title");
+                    if (rawTitle.empty()) rawTitle = jsonStr(j, "description", "TikTok");
+                    extractHashtags(normalizeUtf8Display(rawTitle), t.title, t.tags);
+                    std::string artist = jsonStr(j, "uploader");
+                    if (artist.empty()) artist = jsonStr(j, "creator", "TikTok");
+                    t.artist = normalizeUtf8Display(artist);
+                    t.platform = Platform::TikTok;
+                    std::string srcUrl = jsonStr(j, "url");
+                    if (srcUrl.empty()) srcUrl = jsonStr(j, "webpage_url");
+                    t.sourceUrl = srcUrl;
+                    t.durationSec = jsonDouble(j, "duration", 0.0);
+                    t.thumbnailUrl = jsonStr(j, "thumbnail");
+                    if (t.thumbnailUrl.empty() && j.contains("thumbnails") && j["thumbnails"].is_array() && !j["thumbnails"].empty()) {
+                        t.thumbnailUrl = jsonStr(j["thumbnails"][0], "url");
+                    }
+                    if (!t.sourceUrl.empty()) {
+                        tracks.push_back(std::move(t));
+                    }
+                } catch (...) {}
+            };
 
 #ifdef _WIN32
-            std::string popenCmd = "\"" + cmd + "\"";
-            FILE* pipe = _popen(popenCmd.c_str(), "r");
+            bool launched = runHiddenCommandLines(cmd, parseTtLine);
 #else
+            cmd += " 2>&1";
             FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-            if (!pipe) {
-                err = "Impossible de lancer yt-dlp.";
-            } else {
-                std::string lastErrLine;
+            bool launched = (pipe != nullptr);
+            if (pipe) {
                 char buf[8192];
                 while (fgets(buf, sizeof(buf), pipe)) {
-                    std::string line(buf);
-                    if (line.empty()) continue;
-                    if (line[0] != '{') {
-                        if (line.find("ERROR:") != std::string::npos) {
-                            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                            lastErrLine = line;
-                        }
-                        continue;
-                    }
-                    try {
-                        auto j = json::parse(line);
-                        Track t;
-                        std::string id = j.value("id", "");
-                        t.id = "tt_" + (id.empty() ? std::to_string(tracks.size()) : id);
-                        std::string rawTitle = normalizeUtf8Display(j.value("title", j.value("description", "TikTok")));
-                        extractHashtags(rawTitle, t.title, t.tags);
-                        t.artist = normalizeUtf8Display(j.value("uploader", j.value("creator", "TikTok")));
-                        t.platform = Platform::TikTok;
-                        t.sourceUrl = j.value("url", j.value("webpage_url", ""));
-                        t.durationSec = j.value("duration", 0.0);
-                        t.thumbnailUrl = j.value("thumbnail", "");
-                        if (!t.sourceUrl.empty()) {
-                            tracks.push_back(std::move(t));
-                        }
-                    } catch (...) {}
+                    parseTtLine(std::string(buf));
                 }
-#ifdef _WIN32
-                _pclose(pipe);
-#else
                 pclose(pipe);
+            }
 #endif
+            if (!launched) {
+                err = "Impossible de lancer yt-dlp.";
+            } else {
                 ok = !tracks.empty();
                 if (!ok) {
-                    err = lastErrLine.empty()
-                        ? "Aucun titre TikTok récupéré. Vérifie tes cookies navigateur ou cookies.txt."
-                        : lastErrLine;
+                    if (!lastErrLine.empty()) err = lastErrLine;
+                    else if (!lastNonJsonLine.empty()) err = lastNonJsonLine;
+                    else err = "Aucun titre TikTok récupéré. Vérifie tes cookies navigateur ou cookies.txt.";
                 } else {
                     setStatus(std::to_string(tracks.size()) + " titres TikTok prêts à sélectionner");
                 }

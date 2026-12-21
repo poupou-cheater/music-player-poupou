@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 
 static std::wstring utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -21,6 +22,64 @@ static std::wstring utf8ToWide(const std::string& s) {
     if (len > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), len);
     return w;
 }
+
+#ifdef _WIN32
+static bool runHiddenCommandLines(const std::string& cmdUtf8, const std::function<void(const std::string&)>& onLine) {
+    std::wstring wCmd = utf8ToWide(cmdUtf8);
+    if (wCmd.empty()) return false;
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE readPipe = nullptr, writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return false;
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(
+        nullptr, wCmd.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi
+    );
+    CloseHandle(writePipe);
+
+    if (!ok) {
+        CloseHandle(readPipe);
+        return false;
+    }
+
+    std::string lineBuf;
+    char buf[2048];
+    DWORD bytesRead = 0;
+    while (ReadFile(readPipe, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+        lineBuf.append(buf, bytesRead);
+        size_t nl = 0;
+        while ((nl = lineBuf.find('\n')) != std::string::npos) {
+            std::string line = lineBuf.substr(0, nl);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (onLine) onLine(line);
+            lineBuf.erase(0, nl + 1);
+        }
+    }
+    if (!lineBuf.empty()) {
+        if (lineBuf.back() == '\r') lineBuf.pop_back();
+        if (onLine) onLine(lineBuf);
+    }
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(readPipe);
+    return true;
+}
+#endif
 
 template <typename T>
 static void safeRelease(T*& ptr) {
@@ -362,19 +421,9 @@ void MediaPlayer::setTrackMeasuredLufs(bool hasLufs, float lufs) {
 
 bool MediaPlayer::measureFileLufs(const std::string& filePath, float& outLufs) {
     if (filePath.empty()) return false;
-#ifdef _WIN32
-    std::string cmd = "\"\"tools/ffmpeg.exe\" -hide_banner -nostats -i \"" + filePath + "\" -af ebur128=peak=none -f null NUL 2>&1\"";
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    std::string cmd = "ffmpeg -hide_banner -nostats -i \"" + filePath + "\" -af ebur128=peak=none -f null /dev/null 2>&1";
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-    if (!pipe) return false;
     bool found = false;
     float integrated = -14.0f;
-    char buf[1024];
-    while (fgets(buf, sizeof(buf), pipe)) {
-        std::string line(buf);
+    auto parseLine = [&](const std::string& line) {
         // Summary line looks like: "    I:         -16.4 LUFS"
         size_t pos = line.find("I:");
         size_t lufsPos = line.find("LUFS");
@@ -387,10 +436,19 @@ bool MediaPlayer::measureFileLufs(const std::string& filePath, float& outLufs) {
                 }
             } catch (...) {}
         }
-    }
+    };
+
 #ifdef _WIN32
-    _pclose(pipe);
+    std::string cmd = "\"tools/ffmpeg.exe\" -hide_banner -nostats -i \"" + filePath + "\" -af ebur128=peak=none -f null NUL";
+    if (!runHiddenCommandLines(cmd, parseLine)) return false;
 #else
+    std::string cmd = "ffmpeg -hide_banner -nostats -i \"" + filePath + "\" -af ebur128=peak=none -f null /dev/null 2>&1";
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) return false;
+    char buf[1024];
+    while (fgets(buf, sizeof(buf), pipe)) {
+        parseLine(std::string(buf));
+    }
     pclose(pipe);
 #endif
     if (found) outLufs = integrated;

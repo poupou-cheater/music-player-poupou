@@ -216,6 +216,9 @@ private:
     std::vector<Track> m_accountTracks;
     std::vector<bool> m_accountTrackSelected;
     int m_accountDestPlIdx = 0;
+    int m_accountFetchLimit = 50;
+    char m_accountNewPlNameBuf[128]{};
+    Platform m_accountFetchedPlatform = Platform::TikTok;
     char m_ytClientIdBuf[256]{};
     char m_ytClientSecretBuf[256]{};
     char m_ytPrivateUrlBuf[512]{};
