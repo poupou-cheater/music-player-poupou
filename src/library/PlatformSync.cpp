@@ -121,6 +121,7 @@ void PlatformSync::start() {
     m_syncWorker = std::thread(&PlatformSync::syncWorkerLoop, this);
     m_dlWorker = std::thread(&PlatformSync::dlWorkerLoop, this);
     refreshNetworkStatusAsync();
+    ensureToolsInstalledAsync();
 }
 
 void PlatformSync::stop() {
@@ -191,6 +192,11 @@ void PlatformSync::installUpdateAsync() {
         m_updateStatus = "Préparation de la mise à jour...";
     }
     m_fastQueue.push({TaskType::InstallUpdate, "", "", "", Platform::YouTubeMusic, false, 12, nullptr, nullptr});
+}
+
+void PlatformSync::ensureToolsInstalledAsync() {
+    if (m_library.offlineMode()) return;
+    m_dlQueue.push({TaskType::EnsureTools, "", "", "", Platform::YouTubeMusic, false, 12, nullptr, nullptr});
 }
 
 std::string PlatformSync::latestVersion() const {
@@ -770,10 +776,13 @@ void PlatformSync::fastWorkerLoop() {
                                                 std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
                                                     return static_cast<char>(std::tolower(c));
                                                 });
-                                                if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".zip") == 0) {
-                                                    if (assetUrl.empty() || low.find("win") != std::string::npos) {
-                                                        assetUrl = dl;
-                                                    }
+                                                bool isExe = low.size() >= 4 && low.compare(low.size() - 4, 4, ".exe") == 0;
+                                                bool isZip = low.size() >= 4 && low.compare(low.size() - 4, 4, ".zip") == 0;
+                                                if (isExe) {
+                                                    // Prefer standalone StreamPulse.exe release
+                                                    assetUrl = dl;
+                                                } else if (isZip && assetUrl.empty()) {
+                                                    assetUrl = dl;
                                                 }
                                             }
                                         }
@@ -803,58 +812,78 @@ void PlatformSync::fastWorkerLoop() {
                 m_updateStatus = s;
             };
             if (assetUrl.empty()) {
-                setUpdSt("Aucun fichier .zip trouvé sur GitHub");
+                setUpdSt("Aucun fichier .exe ou .zip trouvé sur GitHub");
                 m_updateInstalling.store(false);
             } else {
                 std::error_code ec;
                 fs::path updateDir = fs::temp_directory_path(ec) / "StreamPulseUpdate";
-                fs::path zipPath = updateDir / "update.zip";
                 fs::path extractDir = updateDir / "extracted";
                 fs::remove_all(extractDir, ec);
-                fs::remove(zipPath, ec);
                 fs::create_directories(extractDir, ec);
 
-                setUpdSt("Téléchargement mise à jour v" + ver + "...");
-                bool dlOk = downloadFileWinHttp(assetUrl, zipPath.string());
-                auto zipSize = fs::file_size(zipPath, ec);
-                if (!dlOk || ec || zipSize < 100000) {
-                    setUpdSt("Échec téléchargement mise à jour");
-                    m_updateInstalling.store(false);
-                } else {
-                    setUpdSt("Extraction dans Temp...");
-                    std::wstring cmdLine = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '"
-                        + zipPath.wstring() + L"' -DestinationPath '" + extractDir.wstring() + L"' -Force\"";
-                    STARTUPINFOW si{};
-                    si.cb = sizeof(si);
-                    PROCESS_INFORMATION pi{};
-                    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
-                    cmdBuf.push_back(L'\0');
-                    DWORD extractExit = 1;
-                    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                        WaitForSingleObject(pi.hProcess, 120000);
-                        GetExitCodeProcess(pi.hProcess, &extractExit);
-                        CloseHandle(pi.hThread);
-                        CloseHandle(pi.hProcess);
-                    }
+                std::string lowUrl = assetUrl;
+                std::transform(lowUrl.begin(), lowUrl.end(), lowUrl.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                bool isExeAsset = lowUrl.size() >= 4 && lowUrl.compare(lowUrl.size() - 4, 4, ".exe") == 0;
 
-                    fs::path payloadDir;
-                    if (extractExit == 0) {
-                        if (fs::exists(extractDir / "StreamPulse.exe", ec)) {
-                            payloadDir = extractDir;
-                        } else {
-                            for (const auto& entry : fs::directory_iterator(extractDir, ec)) {
-                                if (entry.is_directory() && fs::exists(entry.path() / "StreamPulse.exe", ec)) {
-                                    payloadDir = entry.path();
-                                    break;
+                fs::path payloadDir;
+                if (isExeAsset) {
+                    fs::path exeDest = extractDir / "StreamPulse.exe";
+                    setUpdSt("Téléchargement StreamPulse.exe v" + ver + "...");
+                    bool dlOk = downloadFileWinHttp(assetUrl, exeDest.string());
+                    auto exeSize = fs::file_size(exeDest, ec);
+                    if (!dlOk || ec || exeSize < 100000) {
+                        setUpdSt("Échec téléchargement StreamPulse.exe");
+                        m_updateInstalling.store(false);
+                    } else {
+                        payloadDir = extractDir;
+                    }
+                } else {
+                    fs::path zipPath = updateDir / "update.zip";
+                    fs::remove(zipPath, ec);
+                    setUpdSt("Téléchargement mise à jour v" + ver + "...");
+                    bool dlOk = downloadFileWinHttp(assetUrl, zipPath.string());
+                    auto zipSize = fs::file_size(zipPath, ec);
+                    if (!dlOk || ec || zipSize < 100000) {
+                        setUpdSt("Échec téléchargement mise à jour");
+                        m_updateInstalling.store(false);
+                    } else {
+                        setUpdSt("Extraction dans Temp...");
+                        std::wstring cmdLine = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '"
+                            + zipPath.wstring() + L"' -DestinationPath '" + extractDir.wstring() + L"' -Force\"";
+                        STARTUPINFOW si{};
+                        si.cb = sizeof(si);
+                        PROCESS_INFORMATION pi{};
+                        std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+                        cmdBuf.push_back(L'\0');
+                        DWORD extractExit = 1;
+                        if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                            WaitForSingleObject(pi.hProcess, 120000);
+                            GetExitCodeProcess(pi.hProcess, &extractExit);
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                        }
+
+                        if (extractExit == 0) {
+                            if (fs::exists(extractDir / "StreamPulse.exe", ec)) {
+                                payloadDir = extractDir;
+                            } else {
+                                for (const auto& entry : fs::directory_iterator(extractDir, ec)) {
+                                    if (entry.is_directory() && fs::exists(entry.path() / "StreamPulse.exe", ec)) {
+                                        payloadDir = entry.path();
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                }
 
-                    if (payloadDir.empty()) {
-                        setUpdSt("Échec extraction (StreamPulse.exe introuvable)");
-                        m_updateInstalling.store(false);
-                    } else {
+                if (payloadDir.empty() && m_updateInstalling.load()) {
+                    setUpdSt("Échec préparation mise à jour (StreamPulse.exe introuvable)");
+                    m_updateInstalling.store(false);
+                } else if (!payloadDir.empty()) {
                         wchar_t exeBuf[MAX_PATH]{};
                         GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
                         fs::path exePath(exeBuf);
@@ -879,7 +908,7 @@ void PlatformSync::fastWorkerLoop() {
                                 << "xcopy /E /I /Y \"" << payloadDir.string() << "\\*\" \"" << appDir.string() << "\\\" >nul\r\n"
                                 << "echo Relance de StreamPulse...\r\n"
                                 << "start \"\" \"" << exePath.string() << "\"\r\n"
-                                << "del /F /Q \"" << zipPath.string() << "\" >nul 2>&1\r\n"
+                                << "del /F /Q \"" << (updateDir / "update.zip").string() << "\" >nul 2>&1\r\n"
                                 << "rmdir /S /Q \"" << extractDir.string() << "\" >nul 2>&1\r\n"
                                 << "exit\r\n";
                         }
@@ -893,7 +922,6 @@ void PlatformSync::fastWorkerLoop() {
                             setUpdSt("Impossible de lancer l'installateur");
                             m_updateInstalling.store(false);
                         }
-                    }
                 }
             }
         }
@@ -1042,6 +1070,50 @@ void PlatformSync::dlWorkerLoop() {
             if (!m_running.load()) break;
             task = std::move(m_dlQueue.q.front());
             m_dlQueue.q.pop();
+        }
+        if (task.type == TaskType::EnsureTools) {
+            std::error_code ec;
+            fs::create_directories("tools", ec);
+            bool needYt = !fs::exists("tools/yt-dlp.exe", ec) && !fs::exists("yt-dlp.exe", ec);
+            bool needFf = !fs::exists("tools/ffmpeg.exe", ec) && !fs::exists("ffmpeg.exe", ec);
+            if (needYt) {
+                setStatus("Installation auto de yt-dlp.exe...");
+                if (downloadFileWinHttp("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", "tools/yt-dlp.exe")) {
+                    setStatus("yt-dlp.exe installé !");
+                }
+            }
+            if (needFf && m_running.load()) {
+                setStatus("Installation auto de ffmpeg.exe...");
+                fs::path tmpDir = fs::temp_directory_path(ec) / "StreamPulseTools";
+                fs::path ffZip = tmpDir / "ffmpeg.zip";
+                fs::path ffExt = tmpDir / "ext";
+                fs::remove_all(tmpDir, ec);
+                fs::create_directories(ffExt, ec);
+                if (downloadFileWinHttp("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip", ffZip.string())) {
+                    std::wstring cmdLine = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '"
+                        + ffZip.wstring() + L"' -DestinationPath '" + ffExt.wstring() + L"' -Force\"";
+                    STARTUPINFOW si{};
+                    si.cb = sizeof(si);
+                    PROCESS_INFORMATION pi{};
+                    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+                    cmdBuf.push_back(L'\0');
+                    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                        WaitForSingleObject(pi.hProcess, 180000);
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                    }
+                    for (const auto& entry : fs::recursive_directory_iterator(ffExt, ec)) {
+                        if (entry.is_regular_file(ec) && entry.path().filename() == "ffmpeg.exe") {
+                            fs::copy_file(entry.path(), "tools/ffmpeg.exe", fs::copy_options::overwrite_existing, ec);
+                            setStatus("ffmpeg.exe installé !");
+                            break;
+                        }
+                    }
+                }
+                fs::remove_all(tmpDir, ec);
+            }
+            if (needYt || needFf) setStatus("Outils prêts");
+            continue;
         }
 
         if (m_cancelDownloads.load() || m_library.offlineMode() || task.url.empty()) continue;

@@ -39,6 +39,7 @@ public:
     void refreshNetworkStatusAsync();
     void checkUpdatesAsync();
     void installUpdateAsync();
+    void ensureToolsInstalledAsync();
 
     bool hasUpdateAvailable() const { return m_updateAvailable.load(); }
     bool isInstallingUpdate() const { return m_updateInstalling.load(); }
@@ -81,7 +82,8 @@ private:
         ResolveStream,
         SearchPlatform,
         CheckUpdates,
-        InstallUpdate
+        InstallUpdate,
+        EnsureTools
     };
 
     struct Task {
