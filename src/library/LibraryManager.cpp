@@ -42,6 +42,8 @@ static void to_json(json& j, const Track& t) {
         {"localMediaPath", t.localMediaPath},
         {"downloadState", static_cast<int>(t.downloadState)},
         {"liked", t.liked},
+        {"hasMeasuredLufs", t.hasMeasuredLufs},
+        {"measuredLufs", t.measuredLufs},
         {"tags", t.tags},
         {"audioOverride", t.audioOverride}
     };
@@ -60,6 +62,8 @@ static void from_json(const json& j, Track& t) {
     t.localMediaPath = j.value("localMediaPath", "");
     t.downloadState = static_cast<DownloadState>(j.value("downloadState", 0));
     t.liked = j.value("liked", false);
+    t.hasMeasuredLufs = j.value("hasMeasuredLufs", false);
+    t.measuredLufs = j.value("measuredLufs", -14.0f);
     if (j.contains("tags") && j["tags"].is_array()) {
         t.tags = j.at("tags").get<std::vector<std::string>>();
         t.title = rawTitle;
@@ -175,6 +179,8 @@ static void to_json(json& j, const AppSettings& s) {
         {"activeCustomThemeIndex", s.activeCustomThemeIndex},
         {"customThemes", s.customThemes},
         {"volume", s.volume},
+        {"autoNormalizeVolume", s.autoNormalizeVolume},
+        {"normalizeTargetLufs", s.normalizeTargetLufs},
         {"muted", s.muted},
         {"shuffle", s.shuffle},
         {"repeatMode", s.repeatMode},
@@ -210,6 +216,12 @@ static void to_json(json& j, const AppSettings& s) {
         {"forceFocusOnMediaKey", s.forceFocusOnMediaKey},
         {"enableDiscordRPC", s.enableDiscordRPC},
         {"discordClientId", s.discordClientId},
+        {"ytClientId", s.ytClientId},
+        {"ytClientSecret", s.ytClientSecret},
+        {"ytRefreshToken", s.ytRefreshToken},
+        {"ttCookiesBrowser", s.ttCookiesBrowser},
+        {"ttCookiesFile", s.ttCookiesFile},
+        {"ttUsername", s.ttUsername},
         {"keyPlayPause", s.keyPlayPause},
         {"keyMute", s.keyMute},
         {"keyFullscreen", s.keyFullscreen},
@@ -229,6 +241,8 @@ static void from_json(const json& j, AppSettings& s) {
         s.customThemes = j.at("customThemes").get<std::vector<CustomTheme>>();
     }
     s.volume = j.value("volume", 0.85f);
+    s.autoNormalizeVolume = j.value("autoNormalizeVolume", true);
+    s.normalizeTargetLufs = j.value("normalizeTargetLufs", -14.0f);
     s.muted = j.value("muted", false);
     s.shuffle = j.value("shuffle", false);
     s.repeatMode = j.value("repeatMode", j.value("repeat", false) ? 2 : 0);
@@ -268,6 +282,12 @@ static void from_json(const json& j, AppSettings& s) {
     s.forceFocusOnMediaKey = j.value("forceFocusOnMediaKey", false);
     s.enableDiscordRPC = j.value("enableDiscordRPC", true);
     s.discordClientId = j.value("discordClientId", s.discordClientId);
+    s.ytClientId = j.value("ytClientId", std::string());
+    s.ytClientSecret = j.value("ytClientSecret", std::string());
+    s.ytRefreshToken = j.value("ytRefreshToken", std::string());
+    s.ttCookiesBrowser = j.value("ttCookiesBrowser", std::string("firefox"));
+    s.ttCookiesFile = j.value("ttCookiesFile", std::string());
+    s.ttUsername = j.value("ttUsername", std::string());
     s.keyPlayPause = j.value("keyPlayPause", 32);
     s.keyMute = j.value("keyMute", 77);
     s.keyFullscreen = j.value("keyFullscreen", 70);
@@ -795,6 +815,19 @@ void LibraryManager::updateTrackThumbnail(const std::string& playlistId, const s
             if (t.id == trackId) {
                 t.localThumbnailPath = localThumbPath;
                 break;
+            }
+        }
+    }
+}
+
+void LibraryManager::setTrackMeasuredLufs(const std::string& playlistId, const std::string& trackId, float lufs) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    for (auto& p : m_playlists) {
+        if (!playlistId.empty() && p.id != playlistId) continue;
+        for (auto& t : p.tracks) {
+            if (t.id == trackId) {
+                t.hasMeasuredLufs = true;
+                t.measuredLufs = lufs;
             }
         }
     }

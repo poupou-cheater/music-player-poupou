@@ -59,6 +59,7 @@ public:
     void updateTrackThumbnail(const std::string& playlistId, const std::string& trackId,
                               const std::string& localThumbPath);
     void toggleTrackLike(const std::string& playlistId, const std::string& trackId);
+    void setTrackMeasuredLufs(const std::string& playlistId, const std::string& trackId, float lufs);
 
     AppSettings settings() const;
     void updateSettings(const AppSettings& s);

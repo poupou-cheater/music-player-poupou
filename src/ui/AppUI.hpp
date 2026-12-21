@@ -1,5 +1,6 @@
 #pragma once
 
+#include "library/AccountManager.hpp"
 #include "library/DiscordRPC.hpp"
 #include "library/LibraryManager.hpp"
 #include "library/PlatformSync.hpp"
@@ -206,4 +207,23 @@ private:
     char m_newAudioProfileName[64]{ "Mon Profil Audio" };
     char m_audioTextBuf[1024]{};
     std::string m_settingsIoNotice;
+
+    // Accounts (YouTube OAuth2 + TikTok cookies, manual selection)
+    AccountManager m_accounts;
+    std::mutex m_accountMutex;
+    std::vector<DetectedBrowserProfile> m_detectedBrowsers;
+    std::vector<RemotePlaylist> m_ytRemotePlaylists;
+    std::vector<Track> m_accountTracks;
+    std::vector<bool> m_accountTrackSelected;
+    int m_accountDestPlIdx = 0;
+    char m_ytClientIdBuf[256]{};
+    char m_ytClientSecretBuf[256]{};
+    char m_ytPrivateUrlBuf[512]{};
+    char m_ttUserBuf[256]{};
+    char m_ttCookieFileBuf[512]{};
+    int m_ttBrowserIdx = 0; // 0=firefox, 1=edge, 2=chrome, 3=brave, 4=cookies.txt
+    std::string m_accountNotice;
+    bool m_lastSmtcPlaying = false;
+    bool m_lastSmtcOpen = false;
+    std::string m_lastSmtcTrackId;
 };

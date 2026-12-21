@@ -18,20 +18,19 @@ public:
     void setConfig(bool enabled, bool exclusive, bool forceFocus);
     void focusAppWindow();
 
+    // Native OS Media Transport Controls (Windows SMTC / Linux MPRIS2)
+    void updateMetadata(const std::string& title, const std::string& artist, const std::string& album = "");
+    void setPlaybackStatus(bool isPlaying, bool isOpen);
+
     MediaAction pollGlobalMediaKey();
     static std::string keyName(int glfwKey);
 
 private:
-    void updateHotkeys();
+    void updateSmtcEnabled();
 
     bool m_enabled = true;
-    bool m_exclusive = true;
+    bool m_exclusive = false; // Kept for settings compatibility; native SMTC/MPRIS does not steal keys
     bool m_forceFocus = false;
-    bool m_hotkeysRegistered = false;
     void* m_hwnd = nullptr;
-
-    bool m_prevPlayPause = false;
-    bool m_prevNext = false;
-    bool m_prevPrev = false;
-    bool m_prevStop = false;
+    void* m_nativeCtx = nullptr; // Platform-specific SMTC (Win32) or MPRIS2 (Linux) context
 };

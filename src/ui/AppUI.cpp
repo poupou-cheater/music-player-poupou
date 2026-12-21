@@ -87,9 +87,22 @@ void AppUI::init(GLFWwindow* window) {
     auto s = m_library.settings();
     applyPaletteStyle(activePalette(), m_vk);
     m_player.setVolume(s.volume);
+    m_player.setAutoNormalize(s.autoNormalizeVolume, s.normalizeTargetLufs);
     m_player.setMuted(s.muted);
     m_player.setEqGains(s.eqGainsDb);
     m_player.setAudioMixer(s.preampDb, s.balance, s.stereoWidth, s.monoMix, s.softLimiter);
+    std::snprintf(m_ytClientIdBuf, sizeof(m_ytClientIdBuf), "%s", s.ytClientId.c_str());
+    std::snprintf(m_ytClientSecretBuf, sizeof(m_ytClientSecretBuf), "%s", s.ytClientSecret.c_str());
+    std::snprintf(m_ttUserBuf, sizeof(m_ttUserBuf), "%s", s.ttUsername.c_str());
+    std::snprintf(m_ttCookieFileBuf, sizeof(m_ttCookieFileBuf), "%s", s.ttCookiesFile.c_str());
+    m_detectedBrowsers = AccountManager::detectInstalledBrowserProfiles();
+    m_ttBrowserIdx = 0;
+    for (int i = 0; i < static_cast<int>(m_detectedBrowsers.size()); ++i) {
+        if (m_detectedBrowsers[i].ytDlpSpec == s.ttCookiesBrowser) {
+            m_ttBrowserIdx = i;
+            break;
+        }
+    }
     m_shuffle = s.shuffle;
     m_repeatMode = s.repeatMode;
     m_viewMode = std::clamp(s.viewMode, 0, 1);
@@ -220,6 +233,24 @@ ImTextureID AppUI::getTrackThumb(const Track& t) {
 
 void AppUI::applyAudioForTrack(const std::string& playlistId, const Track& track) {
     auto s = m_library.settings();
+    // Apply cached whole-file LUFS if available, or measure once in background for local/downloaded files
+    m_player.setTrackMeasuredLufs(track.hasMeasuredLufs, track.measuredLufs);
+    if (s.autoNormalizeVolume && !track.hasMeasuredLufs && !track.localMediaPath.empty()) {
+        std::string plId = playlistId;
+        std::string trId = track.id;
+        std::string mediaPath = track.localMediaPath;
+        std::thread([this, plId, trId, mediaPath]() {
+            float lufs = -14.0f;
+            if (MediaPlayer::measureFileLufs(mediaPath, lufs)) {
+                m_library.setTrackMeasuredLufs(plId, trId, lufs);
+                m_library.save();
+                if (m_hasCurrentTrack && m_currentTrack.id == trId) {
+                    m_player.setTrackMeasuredLufs(true, lufs);
+                }
+            }
+        }).detach();
+    }
+
     if (track.audioOverride.enabled) {
         m_player.setExtraGainDb(track.audioOverride.gainDb);
         m_player.setEqGains(track.audioOverride.eqGainsDb);
@@ -374,7 +405,20 @@ void AppUI::playPrev() {
 }
 
 void AppUI::handleShortcuts() {
-    // 1. Global Media Keys
+    // 1. Native OS Media Controls (Windows SMTC / Linux MPRIS2)
+    {
+        bool nowPlaying = m_player.isPlaying();
+        bool nowOpen = m_player.isOpen();
+        if (m_hasCurrentTrack && m_currentTrack.id != m_lastSmtcTrackId) {
+            m_lastSmtcTrackId = m_currentTrack.id;
+            m_mediaKeys.updateMetadata(m_currentTrack.title, m_currentTrack.artist, platformName(m_currentTrack.platform));
+        }
+        if (nowPlaying != m_lastSmtcPlaying || nowOpen != m_lastSmtcOpen) {
+            m_lastSmtcPlaying = nowPlaying;
+            m_lastSmtcOpen = nowOpen;
+            m_mediaKeys.setPlaybackStatus(nowPlaying, nowOpen);
+        }
+    }
     MediaAction mact = m_mediaKeys.pollGlobalMediaKey();
     if (mact == MediaAction::PlayPause && m_player.isOpen()) m_player.togglePlayPause();
     else if (mact == MediaAction::Next) playNext();
@@ -432,7 +476,7 @@ void AppUI::handleShortcuts() {
     if (pressedOnce(s.keySeekBack)) m_player.seek(m_player.positionSeconds() - 5.0);
     if (pressedOnce(s.keySeekFwd)) m_player.seek(m_player.positionSeconds() + 5.0);
     if (pressedOnce(s.keyVolUp)) {
-        float v = std::min(1.5f, m_player.volume() + 0.05f);
+        float v = std::min(2.5f, m_player.volume() + 0.05f);
         m_player.setVolume(v);
         m_library.setVolume(v);
     }
@@ -1874,16 +1918,8 @@ void AppUI::renderSettingsTab() {
             ImGui::TextColored(pal.accent, "Touches Média & Discord");
             ImGui::Separator();
 
-            if (ImGui::Checkbox("Enable Global Media Keys (Play/Pause, Next, Prev)", &s.enableMediaKeys)) {
-                m_mediaKeys.setConfig(s.enableMediaKeys, s.mediaKeysExclusive, s.forceFocusOnMediaKey);
-                changed = true;
-            }
-            if (ImGui::Checkbox("Exclusive Media Keys (Only control StreamPulse)", &s.mediaKeysExclusive)) {
-                m_mediaKeys.setConfig(s.enableMediaKeys, s.mediaKeysExclusive, s.forceFocusOnMediaKey);
-                changed = true;
-            }
-            if (ImGui::Checkbox("Force Focus app response in background", &s.forceFocusOnMediaKey)) {
-                m_mediaKeys.setConfig(s.enableMediaKeys, s.mediaKeysExclusive, s.forceFocusOnMediaKey);
+            if (ImGui::Checkbox("Touches média système natives (SMTC Windows / MPRIS2 Linux, sans hook clavier)", &s.enableMediaKeys)) {
+                m_mediaKeys.setConfig(s.enableMediaKeys, s.mediaKeysExclusive, false);
                 changed = true;
             }
             if (ImGui::Checkbox("Enable Discord Rich Presence", &s.enableDiscordRPC)) {
@@ -1972,6 +2008,28 @@ void AppUI::renderSettingsTab() {
         }
 
         if (ImGui::BeginTabItem("Mélangeur Audio")) {
+            m_icons.draw("equalizer", 20.0f, pal.accent);
+            ImGui::SameLine();
+            ImGui::Text("Normalisation du volume (même dB pour toutes les musiques)");
+            ImGui::Separator();
+
+            if (ImGui::Checkbox("Normalisation Auto (EBU R128 / LUFS)", &s.autoNormalizeVolume)) {
+                m_player.setAutoNormalize(s.autoNormalizeVolume, s.normalizeTargetLufs);
+                changed = true;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("(Gain actif: %+.1f dB)", m_player.currentNormGainDb());
+            if (s.autoNormalizeVolume) {
+                ImGui::SetNextItemWidth(220.0f);
+                if (ImGui::SliderFloat("Cible Loudness (LUFS)", &s.normalizeTargetLufs, -20.0f, -8.0f, "%.1f LUFS")) {
+                    m_player.setAutoNormalize(s.autoNormalizeVolume, s.normalizeTargetLufs);
+                    changed = true;
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("(-14 LUFS = standard Spotify / YouTube)");
+            }
+            ImGui::Spacing();
+
             m_icons.draw("equalizer", 20.0f, pal.accent);
             ImGui::SameLine();
             ImGui::Text("Préréglages Audio intégrés");
@@ -2280,6 +2338,302 @@ void AppUI::renderSettingsTab() {
                 ImGui::SetScrollHereY(1.0f);
             }
             ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Comptes (YouTube & TikTok)")) {
+            ImGui::TextColored(pal.accent, "Connexion automatique par navigateur détecté (Zen, Firefox, Brave, Chrome, Edge, Linux...)");
+            ImGui::TextDisabled("Zéro WebView. Requêtes espacées (anti-flag) pour ne pas faire bloquer tes comptes.");
+            ImGui::Separator();
+
+            if (m_detectedBrowsers.empty()) {
+                m_detectedBrowsers = AccountManager::detectInstalledBrowserProfiles();
+            }
+            if (m_ttBrowserIdx >= static_cast<int>(m_detectedBrowsers.size())) m_ttBrowserIdx = 0;
+
+            ImGui::SetNextItemWidth(340.0f);
+            if (ImGui::BeginCombo("Navigateur / Profil", m_detectedBrowsers[m_ttBrowserIdx].displayName.c_str())) {
+                for (int i = 0; i < static_cast<int>(m_detectedBrowsers.size()); ++i) {
+                    if (ImGui::Selectable(m_detectedBrowsers[i].displayName.c_str(), i == m_ttBrowserIdx)) {
+                        m_ttBrowserIdx = i;
+                        s.ttCookiesBrowser = m_detectedBrowsers[i].ytDlpSpec;
+                        changed = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Rescanner")) {
+                m_detectedBrowsers = AccountManager::detectInstalledBrowserProfiles();
+                m_ttBrowserIdx = 0;
+            }
+
+            const std::string activeSpec = m_detectedBrowsers[m_ttBrowserIdx].ytDlpSpec;
+            const bool isFileMode = (activeSpec == "file");
+            if (isFileMode) {
+                ImGui::SetNextItemWidth(340.0f);
+                if (ImGui::InputTextWithHint("##CookiesPath", "Chemin vers cookies.txt...", m_ttCookieFileBuf, sizeof(m_ttCookieFileBuf))) {
+                    s.ttCookiesFile = m_ttCookieFileBuf;
+                    changed = true;
+                }
+            }
+
+            std::string activeBr = isFileMode ? "none" : activeSpec;
+            std::string activeCf = isFileMode ? std::string(m_ttCookieFileBuf) : std::string();
+            bool busy = m_accounts.isBusy();
+
+            ImGui::Spacing();
+            ImGui::TextColored(pal.accent, "YouTube (Likes & Playlists privées)");
+            ImGui::Separator();
+            if (busy) ImGui::BeginDisabled();
+            if (ImGui::Button("Détecter mes Playlists & Likes (doucement)")) {
+                m_accounts.fetchYouTubeCookiePlaylistsAsync(activeBr, activeCf,
+                    [this](bool ok, const std::vector<RemotePlaylist>& pls, const std::string& err) {
+                        std::lock_guard<std::mutex> lk(m_accountMutex);
+                        if (ok) {
+                            m_ytRemotePlaylists = pls;
+                            m_accountNotice = std::to_string(pls.size()) + " playlist(s) trouvée(s). Clique sur une playlist pour choisir les titres.";
+                        } else {
+                            m_accountNotice = err;
+                        }
+                    });
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Charger mes Vidéos Likées (YouTube)")) {
+                m_accounts.fetchYouTubeCookieTracksAsync("LL", activeBr, activeCf, 35,
+                    [this](bool ok, const std::vector<Track>& trs, const std::string& err) {
+                        std::lock_guard<std::mutex> lk(m_accountMutex);
+                        if (ok) {
+                            m_accountTracks = trs;
+                            m_accountTrackSelected.assign(trs.size(), false);
+                            m_accountNotice = std::to_string(trs.size()) + " likes YouTube chargés — coche ceux que tu veux ajouter.";
+                        } else {
+                            m_accountNotice = err;
+                        }
+                    });
+            }
+            ImGui::SetNextItemWidth(340.0f);
+            ImGui::InputTextWithHint("##YtPrivUrl", "Ou colle URL / ID d'une playlist privée YouTube...", m_ytPrivateUrlBuf, sizeof(m_ytPrivateUrlBuf));
+            ImGui::SameLine();
+            if (ImGui::Button("Charger Playlist YouTube")) {
+                m_accounts.fetchYouTubeCookieTracksAsync(m_ytPrivateUrlBuf, activeBr, activeCf, 35,
+                    [this](bool ok, const std::vector<Track>& trs, const std::string& err) {
+                        std::lock_guard<std::mutex> lk(m_accountMutex);
+                        if (ok) {
+                            m_accountTracks = trs;
+                            m_accountTrackSelected.assign(trs.size(), false);
+                            m_accountNotice = std::to_string(trs.size()) + " titres chargés — coche ceux que tu veux ajouter.";
+                        } else {
+                            m_accountNotice = err;
+                        }
+                    });
+            }
+            if (busy) ImGui::EndDisabled();
+
+            {
+                std::lock_guard<std::mutex> lk(m_accountMutex);
+                if (!m_ytRemotePlaylists.empty()) {
+                    ImGui::BeginChild("##YtDetectedPlList", ImVec2(0.0f, 100.0f), true);
+                    for (const auto& rp : m_ytRemotePlaylists) {
+                        std::string label = rp.title + " [" + rp.privacyStatus + "]";
+                        if (ImGui::Selectable((label + "##dpl_" + rp.id).c_str(), false) && !busy) {
+                            std::string plId = rp.id;
+                            m_accounts.fetchYouTubeCookieTracksAsync(plId, activeBr, activeCf, 35,
+                                [this](bool ok, const std::vector<Track>& trs, const std::string& err) {
+                                    std::lock_guard<std::mutex> lk2(m_accountMutex);
+                                    if (ok) {
+                                        m_accountTracks = trs;
+                                        m_accountTrackSelected.assign(trs.size(), false);
+                                        m_accountNotice = std::to_string(trs.size()) + " titres chargés — coche ceux que tu veux ajouter.";
+                                    } else {
+                                        m_accountNotice = err;
+                                    }
+                                });
+                        }
+                    }
+                    ImGui::EndChild();
+                }
+            }
+
+            ImGui::Spacing();
+            ImGui::TextColored(pal.accent, "TikTok (Profil, Likes, Favoris & Collections)");
+            ImGui::Separator();
+            ImGui::SetNextItemWidth(340.0f);
+            if (ImGui::InputTextWithHint("##TtUser", "@username ou URL TikTok (Profil/Likes/Collection)...", m_ttUserBuf, sizeof(m_ttUserBuf))) {
+                s.ttUsername = m_ttUserBuf;
+                changed = true;
+            }
+            if (busy) ImGui::BeginDisabled();
+            auto runTikTokFetch = [&](const std::string& targetUrl, const char* label) {
+                m_accounts.fetchTikTokTracksAsync(targetUrl, activeBr, activeCf, 50,
+                    [this, label](bool ok, const std::vector<Track>& trs, const std::string& err) {
+                        std::lock_guard<std::mutex> lk(m_accountMutex);
+                        if (ok) {
+                            m_accountTracks = trs;
+                            m_accountTrackSelected.assign(trs.size(), false);
+                            m_accountNotice = std::to_string(trs.size()) + " titres TikTok (" + std::string(label) + ") chargés — coche ceux que tu veux ajouter.";
+                        } else {
+                            m_accountNotice = err;
+                        }
+                    });
+            };
+            if (ImGui::Button("Charger Profil / URL##tt_main")) {
+                runTikTokFetch(m_ttUserBuf, "Profil/URL");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Mes Likes TikTok##tt_likes")) {
+                std::string u(m_ttUserBuf);
+                if (!u.empty() && u.find("http") != 0) {
+                    if (u[0] != '@') u = "@" + u;
+                    u = "https://www.tiktok.com/" + u + "/likes";
+                }
+                runTikTokFetch(u, "Likes");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Mes Favoris / Reposts##tt_fav")) {
+                std::string u(m_ttUserBuf);
+                if (!u.empty() && u.find("http") != 0) {
+                    if (u[0] != '@') u = "@" + u;
+                    u = "https://www.tiktok.com/" + u + "/favorites";
+                }
+                runTikTokFetch(u, "Favoris");
+            }
+            if (busy) ImGui::EndDisabled();
+
+            ImGui::TextDisabled("Statut : %s", m_accounts.statusMessage().c_str());
+
+            // Optional Advanced OAuth 2.0 (collapsed by default)
+            if (ImGui::CollapsingHeader("Avancé : Connexion YouTube OAuth 2.0 (Google Client ID)")) {
+                ImGui::SetNextItemWidth(320.0f);
+                if (ImGui::InputText("Google OAuth Client ID", m_ytClientIdBuf, sizeof(m_ytClientIdBuf))) {
+                    s.ytClientId = m_ytClientIdBuf;
+                    changed = true;
+                }
+                ImGui::SetNextItemWidth(320.0f);
+                if (ImGui::InputText("Client Secret (optionnel)", m_ytClientSecretBuf, sizeof(m_ytClientSecretBuf), ImGuiInputTextFlags_Password)) {
+                    s.ytClientSecret = m_ytClientSecretBuf;
+                    changed = true;
+                }
+                bool ytConn = m_accounts.isYouTubeConnected(s.ytRefreshToken);
+                if (busy) ImGui::BeginDisabled();
+                if (ImGui::Button(ytConn ? "Reconnecter OAuth" : "Connecter OAuth")) {
+                    m_accounts.startYouTubeOAuthAsync(s.ytClientId, s.ytClientSecret, [this](bool ok, const std::string& rt, const std::string& err) {
+                        if (ok && !rt.empty()) {
+                            auto st = m_library.settings();
+                            st.ytRefreshToken = rt;
+                            m_library.updateSettings(st);
+                            m_library.save();
+                        }
+                        std::lock_guard<std::mutex> lk(m_accountMutex);
+                        m_accountNotice = ok ? "YouTube OAuth connecté !" : err;
+                    });
+                }
+                if (ytConn) {
+                    ImGui::SameLine();
+                    if (ImGui::Button("Lister Playlists OAuth")) {
+                        m_accounts.fetchYouTubePlaylistsAsync(s.ytClientId, s.ytClientSecret, s.ytRefreshToken,
+                            [this](bool ok, const std::vector<RemotePlaylist>& pls, const std::string& err) {
+                                std::lock_guard<std::mutex> lk(m_accountMutex);
+                                if (ok) {
+                                    m_ytRemotePlaylists = pls;
+                                    m_accountNotice = std::to_string(pls.size()) + " playlists YouTube chargées.";
+                                } else {
+                                    m_accountNotice = err;
+                                }
+                            });
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Déconnecter##yt")) {
+                        m_accounts.disconnectYouTube();
+                        s.ytRefreshToken.clear();
+                        changed = true;
+                    }
+                }
+                if (busy) ImGui::EndDisabled();
+
+                std::lock_guard<std::mutex> lk(m_accountMutex);
+                if (!m_ytRemotePlaylists.empty()) {
+                    ImGui::BeginChild("##YtRemotePlList", ImVec2(0.0f, 90.0f), true);
+                    for (const auto& rp : m_ytRemotePlaylists) {
+                        std::string label = rp.title + " [" + rp.privacyStatus + "]";
+                        if (ImGui::Selectable((label + "##rpl_" + rp.id).c_str(), false) && !busy) {
+                            m_accounts.fetchYouTubePlaylistTracksAsync(s.ytClientId, s.ytClientSecret, s.ytRefreshToken, rp.id,
+                                [this](bool ok, const std::vector<Track>& trs, const std::string& err) {
+                                    std::lock_guard<std::mutex> lk2(m_accountMutex);
+                                    if (ok) {
+                                        m_accountTracks = trs;
+                                        m_accountTrackSelected.assign(trs.size(), false);
+                                        m_accountNotice = std::to_string(trs.size()) + " titres chargés.";
+                                    } else {
+                                        m_accountNotice = err;
+                                    }
+                                });
+                        }
+                    }
+                    ImGui::EndChild();
+                }
+            }
+
+            // Manual Selection Area (nothing added automatically)
+            {
+                std::lock_guard<std::mutex> lk(m_accountMutex);
+                if (!m_accountNotice.empty()) {
+                    ImGui::TextColored(pal.accentSecondary, "%s", m_accountNotice.c_str());
+                }
+                if (!m_accountTracks.empty()) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(pal.accent, "Sélection manuelle (%zu titres disponibles)", m_accountTracks.size());
+                    if (ImGui::Button("Tout cocher##acc_all")) {
+                        std::fill(m_accountTrackSelected.begin(), m_accountTrackSelected.end(), true);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Tout décocher##acc_none")) {
+                        std::fill(m_accountTrackSelected.begin(), m_accountTrackSelected.end(), false);
+                    }
+
+                    auto pls = m_library.playlistsCopy();
+                    if (!pls.empty()) {
+                        if (m_accountDestPlIdx >= static_cast<int>(pls.size())) m_accountDestPlIdx = 0;
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(200.0f);
+                        if (ImGui::BeginCombo("##AccDestPl", pls[m_accountDestPlIdx].name.c_str())) {
+                            for (int i = 0; i < static_cast<int>(pls.size()); ++i) {
+                                if (ImGui::Selectable(pls[i].name.c_str(), i == m_accountDestPlIdx)) {
+                                    m_accountDestPlIdx = i;
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Ajouter la sélection à la playlist")) {
+                            int added = 0;
+                            const std::string destId = pls[m_accountDestPlIdx].id;
+                            for (size_t i = 0; i < m_accountTracks.size() && i < m_accountTrackSelected.size(); ++i) {
+                                if (m_accountTrackSelected[i]) {
+                                    m_library.addTrackToPlaylist(destId, m_accountTracks[i]);
+                                    m_accountTrackSelected[i] = false;
+                                    ++added;
+                                }
+                            }
+                            if (added > 0) {
+                                m_library.save();
+                                m_accountNotice = std::to_string(added) + " titre(s) ajouté(s) manuellement à '" + pls[m_accountDestPlIdx].name + "' !";
+                            }
+                        }
+                    }
+
+                    ImGui::BeginChild("##AccTrackSelect", ImVec2(0.0f, 180.0f), true);
+                    for (size_t i = 0; i < m_accountTracks.size() && i < m_accountTrackSelected.size(); ++i) {
+                        bool sel = m_accountTrackSelected[i];
+                        std::string row = m_accountTracks[i].title + " — " + m_accountTracks[i].artist + "##acct_" + std::to_string(i);
+                        if (ImGui::Checkbox(row.c_str(), &sel)) {
+                            m_accountTrackSelected[i] = sel;
+                        }
+                    }
+                    ImGui::EndChild();
+                }
+            }
+
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -2733,10 +3087,17 @@ void AppUI::renderPlayerBar() {
     float volPct = m_player.volume() * 100.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 2.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 12.0f);
-    ImGui::SetNextItemWidth(100.0f);
-    if (ImGui::SliderFloat("##Vol", &volPct, 0.0f, 150.0f, "")) {
+    ImGui::SetNextItemWidth(98.0f);
+    if (ImGui::SliderFloat("##Vol", &volPct, 0.0f, 250.0f, "")) {
         m_player.setVolume(volPct / 100.0f);
         m_library.setVolume(volPct / 100.0f);
+    }
+    if (ImGui::IsItemHovered()) {
+        if (m_player.autoNormalize()) {
+            ImGui::SetTooltip("Volume: %.0f%% (0-250%% courbe log)\nNormalisation Auto: %+.1f dB", volPct, m_player.currentNormGainDb());
+        } else {
+            ImGui::SetTooltip("Volume: %.0f%% (0-250%% courbe log)", volPct);
+        }
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) m_library.save();
     ImGui::PopStyleVar(2);

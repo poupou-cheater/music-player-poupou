@@ -23,8 +23,13 @@ public:
     void stop();
     void seek(double seconds);
 
-    void setVolume(float volume); // 0.0 .. 1.5 (0% .. 150%)
+    void setVolume(float volume); // 0.0 .. 2.5 (0% .. 250%, perceptual curve)
     float volume() const { return m_volume.load(); }
+    void setAutoNormalize(bool enabled, float targetLufs = -14.0f);
+    void setTrackMeasuredLufs(bool hasLufs, float lufs);
+    static bool measureFileLufs(const std::string& filePath, float& outLufs);
+    bool autoNormalize() const { return m_autoNormalize.load(); }
+    float currentNormGainDb() const { return m_currentNormGainDb.load(); }
     void setExtraGainDb(float db); // per-track / per-playlist dB gain (-12 .. +12 dB)
     void setMuted(bool muted);
     bool isMuted() const { return m_muted.load(); }
@@ -126,6 +131,13 @@ private:
     std::atomic<int> m_fadeInSamples{0};
 
     std::atomic<float> m_volume{0.85f};
+    std::atomic<bool> m_autoNormalize{true};
+    std::atomic<float> m_targetLufs{-14.0f};
+    std::atomic<bool> m_hasTrackLufs{false};
+    std::atomic<float> m_trackLufs{-14.0f};
+    std::atomic<float> m_currentNormGainDb{0.0f};
+    float m_normEnvPower = 0.04f; // Running RMS power estimate for loudness normalizer
+    float m_normGainSmooth = 1.0f;
     std::atomic<float> m_extraGainLinear{1.0f};
     std::atomic<float> m_preampLinear{1.0f};
     std::atomic<float> m_balance{0.0f};

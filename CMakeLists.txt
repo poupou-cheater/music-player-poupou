@@ -20,7 +20,11 @@ FetchContent_Declare(
     GIT_TAG        vulkan-sdk-1.3.296.0
     GIT_SHALLOW    TRUE
 )
-set(VOLK_STATIC_DEFINES VK_USE_PLATFORM_WIN32_KHR CACHE STRING "" FORCE)
+if (WIN32)
+    set(VOLK_STATIC_DEFINES VK_USE_PLATFORM_WIN32_KHR CACHE STRING "" FORCE)
+elseif (UNIX AND NOT APPLE)
+    set(VOLK_STATIC_DEFINES VK_USE_PLATFORM_XLIB_KHR CACHE STRING "" FORCE)
+endif()
 
 # 2. GLFW 3.4
 FetchContent_Declare(
@@ -91,16 +95,15 @@ add_custom_command(
     COMMENT "Embedding SVG icons into EmbeddedIcons.hpp"
 )
 
-# Main Application (WIN32 GUI subsystem, no console window)
-add_executable(StreamPulse WIN32
+set(STREAMPULSE_SOURCES
     "${EMBEDDED_ICONS_HPP}"
     src/main.cpp
-    assets/app_icon.rc
     src/third_party_impl.cpp
     src/vulkan/VulkanContext.cpp
     src/vulkan/VulkanTexture.cpp
     src/media/MediaPlayer.cpp
     src/library/LibraryManager.cpp
+    src/library/AccountManager.cpp
     src/library/PlatformSync.cpp
     src/library/StatsManager.cpp
     src/library/DiscordRPC.cpp
@@ -110,6 +113,12 @@ add_executable(StreamPulse WIN32
     src/ui/AppUI.cpp
 )
 
+if (WIN32)
+    add_executable(StreamPulse WIN32 ${STREAMPULSE_SOURCES} assets/app_icon.rc)
+else()
+    add_executable(StreamPulse ${STREAMPULSE_SOURCES})
+endif()
+
 target_include_directories(StreamPulse PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
@@ -117,29 +126,52 @@ target_include_directories(StreamPulse PRIVATE
 )
 
 target_compile_definitions(StreamPulse PRIVATE
-    NOMINMAX
-    WIN32_LEAN_AND_MEAN
-    UNICODE
-    _UNICODE
     VK_NO_PROTOTYPES
     IMGUI_IMPL_VULKAN_USE_VOLK
 )
 
-target_link_libraries(StreamPulse PRIVATE
-    imgui_lib
-    nlohmann_json::nlohmann_json
-    mfplat
-    mf
-    mfreadwrite
-    mfuuid
-    winhttp
-    windowscodecs
-    winmm
-    dwmapi
-    shlwapi
-    ole32
-    shell32
-)
+if (WIN32)
+    target_compile_definitions(StreamPulse PRIVATE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        UNICODE
+        _UNICODE
+    )
+    target_link_libraries(StreamPulse PRIVATE
+        imgui_lib
+        nlohmann_json::nlohmann_json
+        mfplat
+        mf
+        mfreadwrite
+        mfuuid
+        winhttp
+        ws2_32
+        runtimeobject
+        windowscodecs
+        winmm
+        dwmapi
+        shlwapi
+        ole32
+        shell32
+    )
+elseif (UNIX AND NOT APPLE)
+    find_package(PkgConfig QUIET)
+    if (PkgConfig_FOUND)
+        pkg_check_modules(DBUS dbus-1)
+    endif()
+    target_link_libraries(StreamPulse PRIVATE
+        imgui_lib
+        nlohmann_json::nlohmann_json
+        pthread
+        dl
+        m
+    )
+    if (DBUS_FOUND)
+        target_compile_definitions(StreamPulse PRIVATE STREAMPULSE_HAS_DBUS)
+        target_include_directories(StreamPulse PRIVATE ${DBUS_INCLUDE_DIRS})
+        target_link_libraries(StreamPulse PRIVATE ${DBUS_LIBRARIES})
+    endif()
+endif()
 
 if (MSVC)
     target_link_options(StreamPulse PRIVATE "/ENTRY:mainCRTStartup")

@@ -62,6 +62,8 @@ struct Track {
     std::string localMediaPath;
     DownloadState downloadState = DownloadState::None;
     bool liked = false;
+    bool hasMeasuredLufs = false;
+    float measuredLufs = -14.0f;
     std::vector<std::string> tags;
     AudioOverride audioOverride;
 };
@@ -178,7 +180,9 @@ struct AppSettings {
     GuiTemplate activeTemplate = GuiTemplate::YouTubeMusic;
     int activeCustomThemeIndex = -1;
     std::vector<CustomTheme> customThemes;
-    float volume = 0.85f; // 0.0 .. 1.5 (0% .. 150%)
+    float volume = 0.85f; // 0.0 .. 2.5 (0% .. 250%)
+    bool autoNormalizeVolume = true; // Auto loudness normalization (LUFS)
+    float normalizeTargetLufs = -14.0f; // Target loudness (-20 .. -8 LUFS)
     bool muted = false;
     bool shuffle = false;
     int repeatMode = 0; // 0 = None, 1 = Repeat Same, 2 = Repeat Playlist/Queue
@@ -214,6 +218,14 @@ struct AppSettings {
     bool forceFocusOnMediaKey = false; // Bring app to foreground on media key
     bool enableDiscordRPC = true;
     std::string discordClientId = "1206348731234566144";
+
+    // Accounts (no WebView): YouTube OAuth 2.0 & TikTok browser cookies
+    std::string ytClientId;
+    std::string ytClientSecret;
+    std::string ytRefreshToken;
+    std::string ttCookiesBrowser = "firefox"; // firefox, edge, chrome, brave, file
+    std::string ttCookiesFile;
+    std::string ttUsername;
 
     // Customizable Keybinds (GLFW key codes)
     int keyPlayPause = 32;   // GLFW_KEY_SPACE

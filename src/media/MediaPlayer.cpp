@@ -166,7 +166,58 @@ void MediaPlayer::fillAudioOutput(float* output, uint32_t frameCount) {
         }
     }
 
-    const float gain = m_muted.load() ? 0.0f : (m_volume.load() * m_extraGainLinear.load() * m_preampLinear.load());
+    // Loudness normalizer:
+    // - If track has measured whole-file LUFS (EBU R128): apply 100% CONSTANT gain (zero pumping!)
+    // - Otherwise (unmeasured live stream): fallback to smooth real-time gated RMS normalizer
+    float normGain = 1.0f;
+    if (m_autoNormalize.load() && popped > 0) {
+        if (m_hasTrackLufs.load()) {
+            float diffDb = std::clamp(m_targetLufs.load() - m_trackLufs.load(), -12.0f, 12.0f);
+            normGain = std::pow(10.0f, diffDb / 20.0f);
+            m_normGainSmooth = normGain;
+            m_currentNormGainDb.store(diffDb);
+        } else {
+            double sumSq = 0.0;
+            for (size_t i = 0; i < popped; ++i) {
+                sumSq += static_cast<double>(output[i]) * static_cast<double>(output[i]);
+            }
+            float blockPower = static_cast<float>(sumSq / static_cast<double>(popped));
+            const float blockSec = static_cast<float>(popped / m_channels) / static_cast<float>(m_sampleRate);
+            const double trackPos = m_clockSec.load();
+
+            if (blockPower > 2.5e-4f) {
+                float tau = (trackPos < 1.5) ? 0.25f : 4.0f;
+                if (blockPower > m_normEnvPower) tau = std::min(tau, 0.35f);
+                const float alpha = 1.0f - std::exp(-blockSec / tau);
+                m_normEnvPower += alpha * (blockPower - m_normEnvPower);
+            }
+            float targetRms = std::pow(10.0f, m_targetLufs.load() / 20.0f);
+            float curRms = std::sqrt(std::max(m_normEnvPower, 2.5e-4f));
+            float desiredGain = std::clamp(targetRms / curRms, 0.316f, 2.8f);
+            float coeff = (desiredGain < m_normGainSmooth) ? 0.30f : ((trackPos < 1.5) ? 0.25f : 0.03f);
+            m_normGainSmooth += coeff * (desiredGain - m_normGainSmooth);
+            normGain = m_normGainSmooth;
+            m_currentNormGainDb.store(20.0f * std::log10(std::max(normGain, 1e-4f)));
+        }
+    } else {
+        m_normGainSmooth = 1.0f;
+        m_currentNormGainDb.store(0.0f);
+    }
+
+    // Perceptual volume curve: 0..100% maps smoothly (x^1.6), 100..250% gives up to +10 dB boost
+    const float rawVol = m_volume.load();
+    float volLinear = 0.0f;
+    if (rawVol <= 0.0001f) {
+        volLinear = 0.0f;
+    } else if (rawVol <= 1.0f) {
+        volLinear = std::pow(rawVol, 1.6f);
+    } else {
+        // 1.0 -> 1.0 (0 dB), 2.5 -> ~3.16 (+10 dB)
+        float boostDb = (rawVol - 1.0f) * (10.0f / 1.5f);
+        volLinear = std::pow(10.0f, boostDb / 20.0f);
+    }
+
+    const float gain = m_muted.load() ? 0.0f : (volLinear * normGain * m_extraGainLinear.load() * m_preampLinear.load());
     const float bal = m_balance.load();
     const float balL = (bal > 0.0f) ? (1.0f - bal) : 1.0f;
     const float balR = (bal < 0.0f) ? (1.0f + bal) : 1.0f;
@@ -230,6 +281,9 @@ bool MediaPlayer::open(const std::string& uriOrPath, bool preferAudioOnly) {
     m_durationSec.store(0.0);
     m_buffering.store(true);
     m_fadeInSamples.store(static_cast<int>(m_sampleRate / 100) * static_cast<int>(m_channels));
+    m_normEnvPower = 0.04f;
+    m_normGainSmooth = 1.0f;
+    m_currentNormGainDb.store(0.0f);
     m_audioRing.clear();
 
     {
@@ -290,7 +344,57 @@ void MediaPlayer::seek(double seconds) {
 }
 
 void MediaPlayer::setVolume(float volume) {
-    m_volume.store(std::clamp(volume, 0.0f, 1.5f));
+    m_volume.store(std::clamp(volume, 0.0f, 2.5f));
+}
+
+void MediaPlayer::setAutoNormalize(bool enabled, float targetLufs) {
+    m_autoNormalize.store(enabled);
+    m_targetLufs.store(std::clamp(targetLufs, -22.0f, -6.0f));
+    if (!enabled) {
+        m_currentNormGainDb.store(0.0f);
+    }
+}
+
+void MediaPlayer::setTrackMeasuredLufs(bool hasLufs, float lufs) {
+    m_hasTrackLufs.store(hasLufs);
+    m_trackLufs.store(std::clamp(lufs, -40.0f, 0.0f));
+}
+
+bool MediaPlayer::measureFileLufs(const std::string& filePath, float& outLufs) {
+    if (filePath.empty()) return false;
+#ifdef _WIN32
+    std::string cmd = "\"\"tools/ffmpeg.exe\" -hide_banner -nostats -i \"" + filePath + "\" -af ebur128=peak=none -f null NUL 2>&1\"";
+    FILE* pipe = _popen(cmd.c_str(), "r");
+#else
+    std::string cmd = "ffmpeg -hide_banner -nostats -i \"" + filePath + "\" -af ebur128=peak=none -f null /dev/null 2>&1";
+    FILE* pipe = popen(cmd.c_str(), "r");
+#endif
+    if (!pipe) return false;
+    bool found = false;
+    float integrated = -14.0f;
+    char buf[1024];
+    while (fgets(buf, sizeof(buf), pipe)) {
+        std::string line(buf);
+        // Summary line looks like: "    I:         -16.4 LUFS"
+        size_t pos = line.find("I:");
+        size_t lufsPos = line.find("LUFS");
+        if (pos != std::string::npos && lufsPos != std::string::npos && lufsPos > pos) {
+            try {
+                float v = std::stof(line.substr(pos + 2, lufsPos - (pos + 2)));
+                if (v > -60.0f && v < 0.0f) {
+                    integrated = v;
+                    found = true;
+                }
+            } catch (...) {}
+        }
+    }
+#ifdef _WIN32
+    _pclose(pipe);
+#else
+    pclose(pipe);
+#endif
+    if (found) outLufs = integrated;
+    return found;
 }
 
 void MediaPlayer::setExtraGainDb(float db) {
